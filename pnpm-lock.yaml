@@ -284,6 +284,15 @@ importers:
       '@openmoq/transport':
         specifier: workspace:*
         version: link:../transport
+      '@svta/cml-abr':
+        specifier: ^0.3.0
+        version: 0.3.0(@svta/cml-utils@common-media-library+libs+utils)
+      '@svta/cml-throughput':
+        specifier: ^1.2.0
+        version: 1.2.0(@svta/cml-utils@common-media-library+libs+utils)
+      '@svta/cml-utils':
+        specifier: link:../../../common-media-library/libs/utils
+        version: link:../../../common-media-library/libs/utils
 
   packages/player:
     dependencies:
@@ -647,11 +656,23 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@svta/cml-abr@0.3.0':
+    resolution: {integrity: sha512-/y+03prkM/zrGHFI3QVXdYC9nZ7WN6EWiECvbu/pysKd5AQzvzGZ57SXZmIz80/P+FZuorUDbYo/O1Crscre+A==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@svta/cml-utils': ^1.7.0
+
   '@svta/cml-error-codes@0.1.2':
     resolution: {integrity: sha512-q1xL8W9JR0Yj7h2kAyRWqb7iT7UlOb/rXMDSVpY5EcXUR5w0zHfl22YG4+dYVqtV9XpoIxhp+nXSqZkTo3TSTg==}
     engines: {node: '>=20'}
     peerDependencies:
       '@svta/cml-utils': ^1.6.2
+
+  '@svta/cml-throughput@1.2.0':
+    resolution: {integrity: sha512-j17yN5VK/yh0XbJ/RHp4V89OJ9LxVFkJbhzV3ztj1cI3E0F6lCdK8jtV2OcmpKifKKElHmLOoWz8ak1h6zNccg==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@svta/cml-utils': ^1.7.0
 
   '@types/chai@5.2.3':
     resolution: {integrity: sha512-Mw558oeA9fFbv65/y4mHtXDs9bPnFMZAL/jxdPFUpOHHIXX91mcgEHbS5Lahr+pwZFR8A7GQleRWeI6cGFC2UA==}
@@ -1540,7 +1561,15 @@ snapshots:
   '@rollup/rollup-win32-x64-msvc@4.59.0':
     optional: true
 
+  '@svta/cml-abr@0.3.0(@svta/cml-utils@common-media-library+libs+utils)':
+    dependencies:
+      '@svta/cml-utils': link:../common-media-library/libs/utils
+
   '@svta/cml-error-codes@0.1.2(@svta/cml-utils@common-media-library+libs+utils)':
+    dependencies:
+      '@svta/cml-utils': link:../common-media-library/libs/utils
+
+  '@svta/cml-throughput@1.2.0(@svta/cml-utils@common-media-library+libs+utils)':
     dependencies:
       '@svta/cml-utils': link:../common-media-library/libs/utils
 
