@@ -11,7 +11,8 @@ bundled into `dist/browser`; the root `NOTICE` file carries the attribution
 that the Apache-2.0 license and `@svta/cml-abr`'s dash.js notice require.
 
 Versions adopted: `cml-utils` 1.8.0, `cml-error-codes` 0.1.2, `cml-iso-bmff`
-2.0.0, `cml-drm` 1.1.12 (+ peer `cml-xml` 1.2.2).
+2.0.0, `cml-drm` 1.1.13 (+ peer `cml-xml` 1.2.3). The last three come from the
+`feat/iso-bmff-v2` branch at commit `6c011ec`.
 
 `cml-iso-bmff` 2.0.0 is not published yet. Until it is, the root
 `package.json` has `pnpm.overrides` that link `@svta/cml-iso-bmff`,
@@ -107,7 +108,7 @@ Written against version 2.0.0, which replaces the `IsoBoxReadView` class of
 version 1 with a plain read cursor and field functions.
 
 **Replaced in `packages/browser/src/mp4-box.ts`.** Box structure and field
-parsing go through CML's read cursor. `seekIsoBox` and `nextIsoBox` locate
+parsing go through CML's read cursor. `seekIsoBox` and `iterateChildBoxes` locate
 boxes, and `readTfhd`, `readTfdt`, `readTrun`, `readTrex`, `readMdhd`,
 `readHdlr` and `readTkhd` read their fields: init-segment filtering by handler
 and track_ID (`filterInitSegment`, mvex/trex filtering), trex defaults, mdhd
@@ -115,8 +116,8 @@ timescale, tfdt lookup for read and in-place patch, segment time ranges, tfhd
 defaults, trun sample iteration, and the rewriter's traf/tfhd/trun locator.
 The hand-written `boundedBoxes` walker and all fixed-offset field reads are
 gone. A cursor bounded to one box has the box's byte range (`start`, `end`),
-which the filter, the tfdt patch and the rewriter need; a small local helper
-(`childBoxes`) yields one bounded cursor per child. Each function reads only
+which the filter, the tfdt patch and the rewriter need; CML's
+`iterateChildBoxes` yields one bounded cursor per child. Each function reads only
 the boxes it needs, so an unrelated malformed box cannot fail an otherwise
 valid lookup, and each parse is wrapped so the module's total (null, never
 throw) contract holds. The cursor is created with the `readInt64AsBigInt`
@@ -130,7 +131,7 @@ small `readFields` adapter. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1339 → 1248 lines; track-context.ts 193 → 224.
+**Lines.** mp4-box.ts 1339 → 1230 lines; track-context.ts 193 → 224.
 
 **Stayed local, and why.**
 - *Top-level segment framing* in `readSegmentTimeRanges`,
@@ -139,9 +140,16 @@ box offset.
   while CML stops before any box that overruns its container.
 - *A tfdt version check*: CML's `readTfdt` reads every version other than 1
   as a 32-bit value; Playa rejects versions other than 0 and 1.
-- *A trun guard* that bounds `sample_count` at 100 000 and checks the sample
-  table against the box before CML's `readTrun` allocates one record per
-  declared sample.
+- *A trun guard* that caps `sample_count` at 100 000. CML's `readTrun` now
+  rejects a count whose sample records do not fit the box, and it allocates
+  nothing for a trun with no per-sample fields (it returns `sampleCount`
+  only). Playa still resolves one sample object per declared sample, so the
+  cap stays, and the guard adds empty records for the count-only form.
+- *Sample resolution* (`resolveTrunSamples` in mp4-box.ts): CML now has a
+  function of the same name, but Playa's rules differ and tests pin them. A
+  trex default of 0 counts as absent, `first_sample_flags` wins over a
+  per-sample flags field for sample 0, an unresolved field is 0, and each
+  sample carries its mdat offset.
 - *The in-place tfdt patch* and the *sample-dropping rewriter's* byte surgery
   (`rewriteFragmentDropSamples`, `rewriteTrun`): CML writers produce new boxes
   and have no splice or in-place operation; the rewriter must preserve
@@ -180,20 +188,18 @@ pattern fields and `defaultConstantIv`; `frma.dataFormat` and
 bytes and a declared size of 1..7 as truncation instead of throwing or moving
 backwards; reader results that need no cast.
 
+**Resolved upstream during this adoption** (common-media-library pull
+requests 767 and 768, merged into `feat/iso-bmff-v2`): `iterateChildBoxes`
+replaced the local `childBoxes` helper; `readTrun` checks `sample_count`
+against the box before it allocates; a reader's `RangeError` carries the type
+and position of the box that failed (`isIsoBoxReadError`);
+`readIsoBoxDeclaredSize` tells a truncated box from a box with a bad size;
+`resolveTrunSamples` resolves tfhd and trex defaults.
+
 **Upstream candidates.**
-- `readTrun` allocates `sample_count` records with no bound check against the
-  box; a trun whose flags declare no per-sample fields and a huge count is a
-  memory hazard. Validate `sampleCount * recordSize <= bytesRemaining` and
-  cap or lazily iterate.
-- An iterator that yields a bounded cursor for each child box. `nextIsoBox`
-  returns only the type, so `childBoxes` in mp4-box.ts steps with
-  `nextIsoBox` and then calls `seekIsoBox` again for the same box.
 - `readTfdt` reads an unknown version as version 0, and `readEmsg` returns an
   empty box for one. A strict option, or an error, would let callers drop
   their own version checks.
-- Parse errors carry a byte position but no box path; spec-section style
-  error reporting needs both, and a way to tell a truncated box from a box
-  with a bad size.
 - `readAudioSampleEntry`: honour the QuickTime v1/v2 extension sizes before
   reading child boxes.
 - `readTkhd` (and the other header readers) cannot read only the leading
