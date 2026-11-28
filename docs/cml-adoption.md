@@ -13,6 +13,19 @@ that the Apache-2.0 license and `@svta/cml-abr`'s dash.js notice require.
 Versions adopted: `cml-utils` 1.8.0, `cml-error-codes` 0.1.2, `cml-iso-bmff`
 2.0.0, `cml-drm` 1.1.12 (+ peer `cml-xml` 1.2.2).
 
+`cml-iso-bmff` 2.0.0 is not published yet. Until it is, the root
+`package.json` has `pnpm.overrides` that link `@svta/cml-iso-bmff`,
+`@svta/cml-drm`, `@svta/cml-utils` and `@svta/cml-xml` to a checkout of the
+`feat/iso-bmff-v2` branch of `common-media-library`, cloned next to this
+repository (`../common-media-library`) and built there with `npm ci` and
+`npm run build`. All four are linked for two reasons. The published `cml-drm`
+(1.1.12 and 1.1.13) imports version 1 names that version 2 removed
+(`fourCcToUint32`, `writeAudioSampleEntryBox`, `writeVisualSampleEntryBox`),
+so `cml-drm` has to come from the same branch. A linked package resolves its
+own peers inside the checkout, and a second copy of `cml-utils` next to the
+registry copy breaks module loading in vitest. Once 2.0.0 and a matching
+`cml-drm` are published, remove the overrides and regenerate the lockfile.
+
 ---
 
 ## 1. `@svta/cml-utils` — base64 and hex
