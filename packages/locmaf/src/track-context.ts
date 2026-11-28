@@ -3,20 +3,27 @@
  *
  * The box tree is walked by {@link ./iso-box.js} so every malformation is
  * reported with its draft section and byte offset; the fields of the located
- * mdhd, hdlr and trex boxes are read with `@svta/cml-iso-bmff` readers.
- * tkhd (track_ID only), tenc, frma and schm stay hand-read: CML's readers
- * need the whole box where LOCMAF needs one leading field, its tenc reader
- * does not model the version-1 pattern fields or the constant IV, and its
- * frma/schm fourcc fields are numbers.
+ * mdhd, hdlr, trex, frma, schm and tenc boxes are read with
+ * `@svta/cml-iso-bmff` readers. tkhd (track_ID only) stays hand-read: CML's
+ * reader needs the whole box where LOCMAF needs one leading field.
  *
  * @see draft-einarsson-moq-locmaf-01 section 4.1 (single trak), section 6
  *   step 3 (track_ID, mdhd.timescale, trex defaults, tenc defaults), section 13
  * @module
  */
 
-import { IsoBoxReadView, readHdlr, readMdhd, readTrex } from '@svta/cml-iso-bmff';
+import {
+    createIsoBoxReadCursor,
+    readFrma,
+    readHdlr,
+    readMdhd,
+    readSchm,
+    readTenc,
+    readTrex,
+    type IsoBoxReadCursor,
+} from '@svta/cml-iso-bmff';
 import { LocmafFormatError } from './errors.js';
-import { childBoxes, findChild, readBoxHeader, viewOf, fourccAt, type IsoBoxHeader } from './iso-box.js';
+import { childBoxes, findChild, readBoxHeader, viewOf, type IsoBoxHeader } from './iso-box.js';
 
 /** Reconstruction inputs from the CMAF Header (section 15.1, last paragraph). */
 export interface LocmafTrackContext {
@@ -67,15 +74,20 @@ function requireContent(box: IsoBoxHeader, bytes: number): void {
 
 /**
  * Read the fields of a box the walker located, with a `@svta/cml-iso-bmff`
- * reader over its content. CML's readers throw a RangeError when the box is
- * too short for its fields; that is reported as a section 6 error at the box,
- * matching the walker's own malformation reports.
+ * reader on a cursor over its content. CML's readers throw a RangeError when
+ * the box is too short for its fields; that is reported as an error of
+ * `section` at the box, matching the walker's own malformation reports.
  */
-function readFields<T>(buf: Uint8Array, box: IsoBoxHeader, reader: (view: IsoBoxReadView) => T): T {
+function readFields<T>(
+    buf: Uint8Array,
+    box: IsoBoxHeader,
+    reader: (cursor: IsoBoxReadCursor) => T,
+    section: string = SECTION,
+): T {
     try {
-        return reader(new IsoBoxReadView(buf.subarray(box.contentStart, box.end)));
+        return reader(createIsoBoxReadCursor(buf.subarray(box.contentStart, box.end)));
     } catch {
-        throw new LocmafFormatError(SECTION, box.start, `'${box.type}' box too short for its fields`);
+        throw new LocmafFormatError(section, box.start, `'${box.type}' box too short for its fields`);
     }
 }
 
@@ -149,24 +161,22 @@ export function parseLocmafTrackContext(init: Uint8Array): LocmafTrackContext {
         if (sinf !== undefined) {
             const sinfChildren = childBoxes(init, sinf.contentStart, sinf.end, '13');
             const frma = sinfChildren.find((b) => b.type === 'frma');
-            if (frma !== undefined && frma.end - frma.contentStart >= 4) codecFourcc = fourccAt(init, frma.contentStart);
+            if (frma !== undefined) codecFourcc = readFields(init, frma, readFrma, '13').dataFormat;
             const schm = sinfChildren.find((b) => b.type === 'schm');
-            if (schm !== undefined && schm.end - schm.contentStart >= 8) schemeType = fourccAt(init, schm.contentStart + 4);
+            if (schm !== undefined) schemeType = readFields(init, schm, readSchm, '13').schemeType;
             const schi = sinfChildren.find((b) => b.type === 'schi');
             const tenc = schi && findChild(init, schi.contentStart, schi.end, 'tenc', '13');
             if (tenc !== undefined) {
-                const c = tenc.contentStart;
-                if (tenc.end - c < 24) {
-                    throw new LocmafFormatError('13', tenc.start, 'tenc box too short');
-                }
-                isProtected = init[c + 6] === 1;
-                perSampleIvSize = init[c + 7]!;
-                defaultKid = init.slice(c + 8, c + 24);
+                const fields = readFields(init, tenc, readTenc, '13');
+                isProtected = fields.defaultIsProtected === 1;
+                perSampleIvSize = fields.defaultPerSampleIvSize;
+                // CML returns views of the init; the context keeps its own copies.
+                defaultKid = fields.defaultKid.slice();
                 if (isProtected && perSampleIvSize === 0) {
-                    if (tenc.end - c < 25 || tenc.end - c < 25 + init[c + 24]!) {
-                        throw new LocmafFormatError('13', tenc.start, 'tenc constant IV truncated');
+                    if (fields.defaultConstantIv === undefined) {
+                        throw new LocmafFormatError('13', tenc.start, 'tenc constant IV missing');
                     }
-                    constantIv = init.slice(c + 25, c + 25 + init[c + 24]!);
+                    constantIv = fields.defaultConstantIv.slice();
                 }
             }
         }

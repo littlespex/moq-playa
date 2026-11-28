@@ -10,8 +10,8 @@ package's tsup config marks every dependency `noExternal`, so the CML code is
 bundled into `dist/browser`; the root `NOTICE` file carries the attribution
 that the Apache-2.0 license and `@svta/cml-abr`'s dash.js notice require.
 
-Versions adopted: `cml-utils` 1.7.0, `cml-error-codes` 0.1.2, `cml-iso-bmff`
-1.0.7, `cml-drm` 1.1.12 (+ peer `cml-xml` 1.2.2).
+Versions adopted: `cml-utils` 1.8.0, `cml-error-codes` 0.1.2, `cml-iso-bmff`
+2.0.0, `cml-drm` 1.1.12 (+ peer `cml-xml` 1.2.2).
 
 ---
 
@@ -90,38 +90,45 @@ hand-built `PlayerError` values stay valid.
 
 ## 3. `@svta/cml-iso-bmff` — box parsing
 
+Written against version 2.0.0, which replaces the `IsoBoxReadView` class of
+version 1 with a plain read cursor and field functions.
+
 **Replaced in `packages/browser/src/mp4-box.ts`.** Box structure and field
-parsing now go through `readIsoBoxes` with CML's `readTfhd`, `readTrun`,
-`readTrex`, `readMdhd`, `readHdlr` and `readTkhd`: init-segment filtering by
-handler and track_ID (`filterInitSegment`, mvex/trex filtering), trex defaults,
-mdhd timescale, tfdt lookup for read and in-place patch, segment time ranges,
-tfhd defaults, trun sample iteration, and the rewriter's traf/tfhd/trun
-locator. The hand-written `boundedBoxes` walker and all fixed-offset field
-reads are gone. Each function hands CML only the readers for the boxes it
-reads (`MOOF_READERS`, `TREX_READERS`, `MDHD_READERS`, `TRAK_READERS`), so an
-unrelated malformed box cannot fail an otherwise valid lookup, and each parse
-is wrapped so the module's total (null, never throw) contract holds.
+parsing go through CML's read cursor. `seekIsoBox` and `nextIsoBox` locate
+boxes, and `readTfhd`, `readTfdt`, `readTrun`, `readTrex`, `readMdhd`,
+`readHdlr` and `readTkhd` read their fields: init-segment filtering by handler
+and track_ID (`filterInitSegment`, mvex/trex filtering), trex defaults, mdhd
+timescale, tfdt lookup for read and in-place patch, segment time ranges, tfhd
+defaults, trun sample iteration, and the rewriter's traf/tfhd/trun locator.
+The hand-written `boundedBoxes` walker and all fixed-offset field reads are
+gone. A cursor bounded to one box has the box's byte range (`start`, `end`),
+which the filter, the tfdt patch and the rewriter need; a small local helper
+(`childBoxes`) yields one bounded cursor per child. Each function reads only
+the boxes it needs, so an unrelated malformed box cannot fail an otherwise
+valid lookup, and each parse is wrapped so the module's total (null, never
+throw) contract holds. The cursor is created with the `readInt64AsBigInt`
+option, so `tfdt.baseMediaDecodeTime` is an exact `bigint` from CML's own
+`readTfdt` (unit test case 9 and corpus vector `bmff/frag-tfdt-v1-large`,
+9007199254740993, need the exact value).
 
-**Replaced in `packages/locmaf`.** `track-context.ts` reads the mdhd, hdlr
-and trex fields of the CMAF Header with CML readers through a small
-`readFields` adapter that converts a CML `RangeError` into the LOCMAF section 6
-error at the box offset.
+**Replaced in `packages/locmaf`.** `track-context.ts` reads the mdhd, hdlr,
+trex, frma, schm and tenc fields of the CMAF Header with CML readers through a
+small `readFields` adapter. The adapter converts a CML `RangeError` into the
+LOCMAF error of the right section (6, or 13 for the protection boxes) at the
+box offset.
 
-**Lines.** mp4-box.ts 1339 → 1208 lines (−357 / +226 after the rewrite);
-track-context.ts 193 → 214. Commit total +422 / −506.
+**Lines.** mp4-box.ts 1339 → 1248 lines; track-context.ts 193 → 224.
 
 **Stayed local, and why.**
 - *Top-level segment framing* in `readSegmentTimeRanges`,
   `peekSegmentMetadata` and `locateMoofMdat`: Playa clamps an overrunning
   top-level moof to the buffer (corpus vector `bmff/box-overrun` pins it),
-  while CML's iterator stops at any box that overruns its container.
-- *A local tfdt reader* (plugged into CML's reader map) that keeps
-  `baseMediaDecodeTime` a `bigint`. CML's `readTfdt` returns a `number`,
-  lossy above 2^53; unit test case 9 and corpus vector
-  `bmff/frag-tfdt-v1-large` (9007199254740993) need the exact value.
-- *A trun guard* (also via the reader map) that bounds `sample_count` at
-  100 000 and checks the sample table against the box before CML's `readTrun`
-  allocates one record per declared sample.
+  while CML stops before any box that overruns its container.
+- *A tfdt version check*: CML's `readTfdt` reads every version other than 1
+  as a 32-bit value; Playa rejects versions other than 0 and 1.
+- *A trun guard* that bounds `sample_count` at 100 000 and checks the sample
+  table against the box before CML's `readTrun` allocates one record per
+  declared sample.
 - *The in-place tfdt patch* and the *sample-dropping rewriter's* byte surgery
   (`rewriteFragmentDropSamples`, `rewriteTrun`): CML writers produce new boxes
   and have no splice or in-place operation; the rewriter must preserve
@@ -129,51 +136,58 @@ track-context.ts 193 → 214. Commit total +422 / −506.
 - *HEVC NAL helpers*: codec layer, not ISO BMFF.
 - *LOCMAF's box walker* (`iso-box.ts`) and its section-numbered error
   reporting (`cmaf-chunk.ts`, `chunk-samples.ts`, `emsg.ts`): the unit tests
-  and the corpus pin section and byte offset on malformation, and CML's
-  reader silently stops on truncation (no position), misparses a box whose
-  size is 1..7, treats an unknown emsg version as v0, and returns 64-bit
-  values as `number`.
+  and the corpus pin section and byte offset on malformation. CML ends a walk
+  before a truncated or undersized box with no error, and the position it
+  leaves does not tell the two cases apart. Its `readEmsg` returns an empty
+  box for an unknown version where LOCMAF reports an error.
 - *tkhd track_ID* in `track-context.ts`: CML's `readTkhd` needs the whole
   80/92-byte box; LOCMAF needs one leading field, and two synthetic fixtures
   in the repo (and plausibly minimal real headers) stop 4 bytes short.
-- *tenc / frma / schm* in `track-context.ts`: CML's `readTenc` lumps
-  reserved + pattern + isProtected into one 3-byte field and omits the
-  version-1 pattern fields and the constant IV; `frma.dataFormat` and
-  `schm.schemeType` are numbers, not fourcc strings.
-- *`codecDescriptionFromInit`* (`frame.ts`): CML's `readAudioSampleEntryBox`
+- *`codecDescriptionFromInit`* (`frame.ts`): CML's `readAudioSampleEntry`
   does not handle the QuickTime v1/v2 sound description extensions (44/64
-  fixed bytes), and sample entries of types without a reader (`av01`,
-  `Opus`, `vp09`, `fLaC`, ...) come back raw with no children.
+  fixed bytes).
 
-**Behaviour.** The documented contracts hold (all 1196 lines of mp4-box tests,
-the BMFF corpus, the fuzz and regression suites pass unchanged). Differences
-only on malformed input: CML reads a nested box with `size == 0` ("to end")
-or `size == 1` (largesize) as the spec says where Playa's walker stopped; a
-nested box too short for its fields now fails the enclosing parse (null)
-instead of being skipped; `readMdhdTimescale` still rejects versions other
-than 0/1 through an explicit check. `@openmoq/locmaf` now has a runtime
-dependency (its index.ts note was updated).
+**Behaviour.** The documented contracts hold (the mp4-box tests, the BMFF
+corpus, the fuzz and regression suites pass unchanged). Differences only on
+malformed input: CML reads a nested box with `size == 0` ("to end") or
+`size == 1` (largesize) as the spec says where Playa's walker stopped; a
+nested tfhd, tfdt or trun too short for its fields fails the enclosing moof
+(null) instead of being skipped; `readMdhdTimescale` still rejects versions
+other than 0/1 through an explicit check. In `track-context.ts`, a frma or
+schm too short for CML's reader is now a section 13 error. Before, a frma
+under 4 content bytes or a schm under 8 was ignored, and a schm of 8 to 11
+content bytes (no `scheme_version`) was accepted. `@openmoq/locmaf` now has a
+runtime dependency (its index.ts note was updated).
+
+**What version 2 resolved.** Version 1 lacked these, and each was a reason to
+keep code local: a `bigint` option for 64-bit fields (`int64:
+readInt64AsBigInt`); `readTenc` with `defaultIsProtected`, the version-1
+pattern fields and `defaultConstantIv`; `frma.dataFormat` and
+`schm.schemeType` as fourcc strings; a box walk that treats 1..7 trailing
+bytes and a declared size of 1..7 as truncation instead of throwing or moving
+backwards; reader results that need no cast.
 
 **Upstream candidates.**
-- 64-bit fields (`tfdt.baseMediaDecodeTime`, `emsg.presentationTime`,
-  `sidx`, `mdhd` v1 times) are `number`; a `bigint` option or overload.
 - `readTrun` allocates `sample_count` records with no bound check against the
   box; a trun whose flags declare no per-sample fields and a huge count is a
   memory hazard. Validate `sampleCount * recordSize <= bytesRemaining` and
   cap or lazily iterate.
-- The `IsoBoxReadView` iterator throws a `RangeError` on 1..7 trailing bytes
-  (header read past the end) instead of treating them as truncation, and
-  misparses a box whose declared size is 1..7 (cursor moves backwards).
-- Parse errors carry no byte offset or box path; spec-section style error
-  reporting needs that.
-- `readTenc`: expose `defaultIsProtected`, the version-1
-  `defaultCryptByteBlock` / `defaultSkipByteBlock`, and `defaultConstantIv`.
-- `readAudioSampleEntryBox`: honour the QuickTime v1/v2 extension sizes
-  before reading child boxes.
-- `frma.dataFormat` / `schm.schemeType` as fourcc strings (or export the
-  inverse of `fourCcToUint32`).
-- `ParsedBox` typing: a custom reader's return type is not assignable to
-  `ParsedIsoBox` unless it matches an `IsoBoxMap` entry, so consumers cast.
+- An iterator that yields a bounded cursor for each child box. `nextIsoBox`
+  returns only the type, so `childBoxes` in mp4-box.ts steps with
+  `nextIsoBox` and then calls `seekIsoBox` again for the same box.
+- `readTfdt` reads an unknown version as version 0, and `readEmsg` returns an
+  empty box for one. A strict option, or an error, would let callers drop
+  their own version checks.
+- Parse errors carry a byte position but no box path; spec-section style
+  error reporting needs both, and a way to tell a truncated box from a box
+  with a bad size.
+- `readAudioSampleEntry`: honour the QuickTime v1/v2 extension sizes before
+  reading child boxes.
+- `readTkhd` (and the other header readers) cannot read only the leading
+  fields of a box that is cut short.
+- Release: `cml-iso-bmff` 2.0.0 imports `decodeUtf8`, which needs
+  `cml-utils` 1.8.0 or later, and it needs a `cml-drm` release ported to the
+  version 2 names. The published `cml-drm` fails to load next to 2.0.0.
 
 ---
 
