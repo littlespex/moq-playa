@@ -45,8 +45,12 @@ import {
   readTkhd,
   readTrex,
   readTrun,
+  readUint24,
+  readUint32,
+  readUint8,
   resolveTrunSamples as resolveCmlTrunSamples,
   seekIsoBox,
+  seekIsoBoxes,
   type IsoBoxReadCursor,
   type TrackFragmentBaseMediaDecodeTimeBox,
   type TrackFragmentHeaderBox,
@@ -100,17 +104,6 @@ function cursorOver(data: Uint8Array): BoxCursor {
   return createIsoBoxReadCursor(data, { int64: readInt64AsBigInt });
 }
 
-/**
- * A cursor for every child of `type` from the position of `parent` to its
- * end. CML's `iterateChildBoxes` reads no field, so the walk never throws. It
- * ends before a box whose declared size overruns `parent` (CML treats it as
- * truncated), and it does not move the position of `parent`.
- */
-function* childBoxesOfType(parent: BoxCursor, type: string): Generator<BoxCursor> {
-  for (const [childType, child] of iterateChildBoxes(parent)) {
-    if (childType === type) yield child;
-  }
-}
 
 /** The bytes of a box (header included) as a view into the cursor's buffer. */
 function boxBytes(box: BoxCursor): Uint8Array {
@@ -180,7 +173,7 @@ function readTrunGuarded(cursor: BoxCursor): TrunBox {
 }
 
 /** The boxes of one traf that Playa reads. Offsets count from the moof's first byte. */
-interface TrafBoxes {
+interface TrafBoxes<T> {
   /** Offset of the traf's first header byte. */
   readonly start: number;
   /** Offset of the first byte after the traf. */
@@ -189,12 +182,13 @@ interface TrafBoxes {
   readonly tfhd: Located<TfhdBox> | undefined;
   /** The first tfdt, if any. */
   readonly tfdt: Located<TfdtBox> | undefined;
-  readonly truns: readonly Located<TrunBox>[];
+  readonly truns: readonly Located<T>[];
 }
 
 /**
- * Read the tfhd, tfdt and trun boxes of every traf in a moof (header
- * included). The moof's declared size is not consulted: its children are read
+ * Read the first tfhd, the first tfdt and every trun of every traf in a moof
+ * (header included). `readTrunBox` reads each trun, so a caller that needs
+ * only durations does not pay for one object per sample. The moof's declared size is not consulted: its children are read
  * from byte 8 to the end of `moof`, so the caller passes a moof it has
  * already bounded.
  *
@@ -203,29 +197,24 @@ interface TrafBoxes {
  * child whose declared size overruns its parent ends that parent's walk
  * without an error.
  */
-function readTrafs(moof: Uint8Array): TrafBoxes[] | null {
+function readTrafs<T>(
+  moof: Uint8Array,
+  readTrunBox: (cursor: BoxCursor) => T,
+): TrafBoxes<T>[] | null {
   const moofBody = cursorOver(moof);
   moofBody.pos = 8;
   try {
-    const trafs: TrafBoxes[] = [];
-    for (const traf of childBoxesOfType(moofBody, 'traf')) {
-      let tfhd: Located<TfhdBox> | undefined;
-      let tfdt: Located<TfdtBox> | undefined;
-      const truns: Located<TrunBox>[] = [];
-      for (const [type, child] of iterateChildBoxes(traf)) {
-        if (type === 'tfhd') {
-          const located = locate(child, readTfhd);
-          tfhd ??= located;
-        } else if (type === 'tfdt') {
-          const located = locate(child, readTfdtChecked);
-          tfdt ??= located;
-        } else if (type === 'trun') {
-          truns.push(locate(child, readTrunGuarded));
-        }
-      }
-      trafs.push({ start: traf.start, end: traf.end, tfhd, tfdt, truns });
-    }
-    return trafs;
+    return seekIsoBoxes(moofBody, ['traf']).map((traf) => {
+      const tfhd = seekIsoBox(traf, ['tfhd']);
+      const tfdt = seekIsoBox(traf, ['tfdt']);
+      return {
+        start: traf.start,
+        end: traf.end,
+        tfhd: tfhd ? locate(tfhd, readTfhd) : undefined,
+        tfdt: tfdt ? locate(tfdt, readTfdtChecked) : undefined,
+        truns: seekIsoBoxes(traf, ['trun']).map((trun) => locate(trun, readTrunBox)),
+      };
+    });
   } catch {
     return null;
   }
@@ -350,7 +339,17 @@ function locateTfdt(moof: Uint8Array): Located<TfdtBox> | null {
   if (moof.byteLength < 8 || boxType(moof, 0) !== 'moof') return null;
   const moofSize = boxSize(moof, 0);
   if (moofSize < 8 || moofSize > moof.byteLength) return null;
-  return readTrafs(moof.subarray(0, moofSize))?.[0]?.tfdt ?? null;
+  // Seek straight to the tfdt of the first traf. No other box is read, so the
+  // cost does not grow with the number of samples in the trun.
+  const moofBody = cursorOver(moof.subarray(0, moofSize));
+  moofBody.pos = 8;
+  try {
+    const traf = seekIsoBox(moofBody, ['traf']);
+    const tfdt = traf && seekIsoBox(traf, ['tfdt']);
+    return tfdt ? locate(tfdt, readTfdtChecked) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -469,9 +468,9 @@ const TRUN_FLAG_SAMPLE_FLAGS = 0x000400;
 const TRUN_FLAG_SAMPLE_CTO = 0x000800;
 
 /**
- * Compute the total sample duration contributed by one parsed trun. CML's
- * `resolveTrunSamples` supplies each sample's duration (per-sample value,
- * else the tfhd default, else the trex default).
+ * Compute the total sample duration contributed by one trun: the per-sample
+ * durations if the trun carries them, else the tfhd default, else the trex
+ * default, each applied to every sample.
  *
  * Playa's policy on top: a trex default of 0 is not a duration source. A trex
  * box always carries the field, and encoders that put durations in tfhd or
@@ -481,23 +480,58 @@ const TRUN_FLAG_SAMPLE_CTO = 0x000800;
  * @returns `{ totalDuration, sampleCount, scored }` — `scored: false`
  *          means no duration source was usable for this trun.
  */
+/** What `readSegmentTimeRanges` needs from one trun. */
+interface TrunDurations {
+  readonly sampleCount: number;
+  /** Sum of the per-sample durations, or null when the trun carries none. */
+  readonly durationSum: bigint | null;
+}
+
+/**
+ * Read the sample count and the summed per-sample durations of a trun with
+ * CML's field functions, without one object per sample. `readSegmentTimeRanges`
+ * runs on every appended fragment and needs nothing else from the trun. The
+ * checks match {@link readTrunGuarded}: the count is capped and the sample
+ * records must fit the box.
+ */
+function readTrunDurations(cursor: BoxCursor): TrunDurations {
+  readUint8(cursor); // version
+  const flags = readUint24(cursor);
+  const sampleCount = readUint32(cursor);
+  if (sampleCount > MAX_TRUN_SAMPLE_COUNT) {
+    throw new RangeError(`trun sample_count ${sampleCount} exceeds ${MAX_TRUN_SAMPLE_COUNT}`);
+  }
+  if ((flags & TRUN_FLAG_DATA_OFFSET) !== 0) readUint32(cursor);
+  if ((flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) !== 0) readUint32(cursor);
+  const hasDuration = (flags & TRUN_FLAG_SAMPLE_DURATION) !== 0;
+  const recordSize = (hasDuration ? 4 : 0)
+    + ((flags & TRUN_FLAG_SAMPLE_SIZE) !== 0 ? 4 : 0)
+    + ((flags & TRUN_FLAG_SAMPLE_FLAGS) !== 0 ? 4 : 0)
+    + ((flags & TRUN_FLAG_SAMPLE_CTO) !== 0 ? 4 : 0);
+  if (sampleCount * recordSize > cursor.end - cursor.pos) {
+    throw new RangeError('trun sample records exceed the box');
+  }
+  if (!hasDuration) return { sampleCount, durationSum: null };
+
+  // The duration is the first field of each record. The sum stays below
+  // 2^53: at most 100 000 samples of at most 2^32 - 1 ticks.
+  const { view, pos } = cursor;
+  let sum = 0;
+  for (let i = 0; i < sampleCount; i++) sum += view.getUint32(pos + i * recordSize);
+  return { sampleCount, durationSum: BigInt(sum) };
+}
+
 function computeTrunDuration(
-  trun: TrunBox,
+  trun: TrunDurations,
   tfhdDefault: number | undefined,
   trexDefault: number | undefined,
 ): { totalDuration: bigint; sampleCount: number; scored: boolean } {
-  const sampleCount = trun.samples.length;
-  const scored = (trun.flags & TRUN_FLAG_SAMPLE_DURATION) !== 0
-    || tfhdDefault !== undefined
-    || (trexDefault !== undefined && trexDefault > 0);
-  if (!scored) return { totalDuration: 0n, sampleCount, scored: false };
+  const { sampleCount, durationSum } = trun;
+  if (durationSum !== null) return { totalDuration: durationSum, sampleCount, scored: true };
 
-  const tfhd = tfhdDefault === undefined ? {} : { defaultSampleDuration: tfhdDefault };
-  let totalDuration = 0n;
-  for (const sample of resolveCmlTrunSamples(trun, tfhd)) {
-    totalDuration += BigInt(sample.sampleDuration ?? trexDefault ?? 0);
-  }
-  return { totalDuration, sampleCount, scored: true };
+  const fallback = tfhdDefault ?? (trexDefault !== undefined && trexDefault > 0 ? trexDefault : undefined);
+  if (fallback === undefined) return { totalDuration: 0n, sampleCount, scored: false };
+  return { totalDuration: BigInt(sampleCount) * BigInt(fallback), sampleCount, scored: true };
 }
 
 /**
@@ -552,7 +586,7 @@ export function readSegmentTimeRanges(
     const moof = segment.subarray(pos, pos + size);
     pos += size;
 
-    const trafs = readTrafs(moof);
+    const trafs = readTrafs(moof, readTrunDurations);
     if (!trafs) {
       emit('malformed-moof', `moof at ${moofStart}: a child box is too short for its fields`);
       continue;
@@ -626,18 +660,14 @@ export function readSegmentTimeRanges(
 export function readTrexDefaults(initSegment: Uint8Array): Map<number, TrexDefaults> {
   const result = new Map<number, TrexDefaults>();
   try {
-    for (const moov of childBoxesOfType(cursorOver(initSegment), 'moov')) {
-      for (const mvex of childBoxesOfType(moov, 'mvex')) {
-        for (const trexBox of childBoxesOfType(mvex, 'trex')) {
-          const trex = readTrex(trexBox);
-          result.set(trex.trackId, {
-            trackId: trex.trackId,
-            defaultSampleDuration: trex.defaultSampleDuration,
-            defaultSampleSize: trex.defaultSampleSize,
-            defaultSampleFlags: trex.defaultSampleFlags,
-          });
-        }
-      }
+    for (const trexBox of seekIsoBoxes(cursorOver(initSegment), ['moov', 'mvex', 'trex'])) {
+      const trex = readTrex(trexBox);
+      result.set(trex.trackId, {
+        trackId: trex.trackId,
+        defaultSampleDuration: trex.defaultSampleDuration,
+        defaultSampleSize: trex.defaultSampleSize,
+        defaultSampleFlags: trex.defaultSampleFlags,
+      });
     }
   } catch {
     return new Map();
@@ -658,17 +688,12 @@ export function readTrexDefaults(initSegment: Uint8Array): Map<number, TrexDefau
  */
 export function readMdhdTimescale(initSegment: Uint8Array): number | null {
   try {
-    for (const moov of childBoxesOfType(cursorOver(initSegment), 'moov')) {
-      for (const trak of childBoxesOfType(moov, 'trak')) {
-        for (const mdia of childBoxesOfType(trak, 'mdia')) {
-          const mdhdBox = seekIsoBox(mdia, ['mdhd']);
-          if (!mdhdBox) continue;
-          const mdhd = readMdhd(mdhdBox);
-          if (mdhd.version !== 0 && mdhd.version !== 1) return null;
-          return mdhd.timescale === 0 ? null : mdhd.timescale;
-        }
-      }
-    }
+    // seekIsoBox moves on to the next moov, trak or mdia when one has no mdhd.
+    const mdhdBox = seekIsoBox(cursorOver(initSegment), ['moov', 'trak', 'mdia', 'mdhd']);
+    if (!mdhdBox) return null;
+    const mdhd = readMdhd(mdhdBox);
+    if (mdhd.version !== 0 && mdhd.version !== 1) return null;
+    return mdhd.timescale === 0 ? null : mdhd.timescale;
   } catch {
     return null;
   }
@@ -976,7 +1001,7 @@ function locateTrafBoxes(moof: Uint8Array): {
   trun: TrunBox; trunOffset: number; trunSize: number;
 } | null {
   if (moof.byteLength < 8) return null;
-  const trafs = readTrafs(moof);
+  const trafs = readTrafs(moof, readTrunGuarded);
   if (!trafs || trafs.length !== 1) return null;
   const traf = trafs[0]!;
 

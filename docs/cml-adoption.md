@@ -12,7 +12,7 @@ that the Apache-2.0 license and `@svta/cml-abr`'s dash.js notice require.
 
 Versions adopted: `cml-utils` 1.8.0, `cml-error-codes` 0.1.2, `cml-iso-bmff`
 2.0.0, `cml-drm` 1.1.13 (+ peer `cml-xml` 1.2.3). The last three come from the
-`feat/iso-bmff-v2` branch at commit `521506a`.
+`feat/iso-bmff-v2` branch at commit `5161cad`.
 
 `cml-iso-bmff` 2.0.0 is not published yet. Until it is, the root
 `package.json` has `pnpm.overrides` that link `@svta/cml-iso-bmff`,
@@ -108,7 +108,8 @@ Written against version 2.0.0, which replaces the `IsoBoxReadView` class of
 version 1 with a plain read cursor and field functions.
 
 **Replaced in `packages/browser/src/mp4-box.ts`.** Box structure and field
-parsing go through CML's read cursor. `seekIsoBox` and `iterateChildBoxes` locate
+parsing go through CML's read cursor. `seekIsoBox`, `seekIsoBoxes` and
+`iterateChildBoxes` locate
 boxes, and `readTfhd`, `readTfdt`, `readTrun`, `readTrex`, `readMdhd`,
 `readHdlr` and `readTkhd` read their fields: init-segment filtering by handler
 and track_ID (`filterInitSegment`, mvex/trex filtering), trex defaults, mdhd
@@ -131,7 +132,16 @@ small `readFields` adapter. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1339 → 1236 lines; track-context.ts 193 → 224.
+**Lines.** mp4-box.ts 1339 → 1261 lines; track-context.ts 193 → 224.
+
+**Per-fragment cost.** Four functions run on every fragment:
+`readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
+`patchBaseMediaDecodeTime`. They are written to read only what they need. The
+tfdt lookup seeks straight to the tfdt of the first traf and reads no other
+box. `readSegmentTimeRanges` reads each trun's count and sums its per-sample
+durations with CML's field functions, without one object per sample. A
+micro-benchmark on Node 24 (1-sample and 30-sample fragments) puts all four
+at or below the cost of the hand-written code they replaced.
 
 **Stayed local, and why.**
 - *Top-level segment framing* in `readSegmentTimeRanges`,
@@ -192,8 +202,8 @@ bytes and a declared size of 1..7 as truncation instead of throwing or moving
 backwards; reader results that need no cast.
 
 **Resolved upstream during this adoption** (common-media-library pull
-requests 767 to 770, merged into `feat/iso-bmff-v2`): `iterateChildBoxes`
-replaced the local `childBoxes` helper; `readTrun` checks `sample_count`
+requests 767 to 771, merged into `feat/iso-bmff-v2`): `iterateChildBoxes`
+and `seekIsoBoxes` replaced the local child-box helpers; `readTrun` checks `sample_count`
 against the box before it allocates; `resolveTrunSamples` resolves tfhd and
 trex defaults and accepts the bare default fields, so mp4-box.ts passes its
 `TfhdDefaults` and `TrexDefaults` straight through.
