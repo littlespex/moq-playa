@@ -175,6 +175,17 @@ at or below the cost of the hand-written code they replaced.
   before a truncated or undersized box with no error, and the position it
   leaves does not tell the two cases apart. Its `readEmsg` returns an empty
   box for an unknown version where LOCMAF reports an error.
+- *LOCMAF's canonical chunk writer* (`buildCanonicalChunk` in
+  `reconstruct.ts`): it writes the moof, the CENC boxes and the mdat with
+  `ByteWriter` and box sizes computed up front. A trial wrote the same bytes
+  with CML's write cursor and field functions (`beginIsoFullBox`,
+  `writeUint32`, `endIsoBox`), so that CML computes the sizes. The trial has
+  28 fewer lines of code. It adds 1950 bytes to the minified LOCMAF bundle
+  (677 after gzip), because `ByteWriter` stays for the LOCMAF wire format. It
+  is 5 to 25 percent slower for an object of one sample and within 10 percent
+  for a chunk of 30 samples. It returns a view of a larger buffer unless the
+  sizes are computed anyway. A second trial with box objects and CML's box
+  writers was larger and slower, and CML has no writer for saiz, saio or senc.
 - *tkhd track_ID* in `track-context.ts`: CML's `readTkhd` needs the whole
   80/92-byte box; LOCMAF needs one leading field, and two synthetic fixtures
   in the repo (and plausibly minimal real headers) stop 4 bytes short.
