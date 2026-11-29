@@ -166,6 +166,18 @@ importers:
       '@openmoq/webtransport':
         specifier: workspace:*
         version: link:../webtransport
+      '@svta/cml-drm':
+        specifier: ^1.1.13
+        version: 1.1.13(@svta/cml-iso-bmff@1.0.7(@svta/cml-utils@1.8.0))(@svta/cml-utils@1.8.0)(@svta/cml-xml@1.2.3(@svta/cml-utils@1.8.0))
+      '@svta/cml-iso-bmff':
+        specifier: ^1.0.7
+        version: 1.0.7(@svta/cml-utils@1.8.0)
+      '@svta/cml-utils':
+        specifier: ^1.8.0
+        version: 1.8.0
+      '@svta/cml-xml':
+        specifier: ^1.2.3
+        version: 1.2.3(@svta/cml-utils@1.8.0)
 
   packages/compat-browser:
     dependencies:
@@ -675,6 +687,30 @@ packages:
     resolution: {integrity: sha512-2HRCml6OztYXyJXAvdDXPKcawukWY2GpR5/nxKp4iBgiO3wcoEGkAaqctIbZcNB6KlUQBIqt8VYkNSj2397EfA==}
     cpu: [x64]
     os: [win32]
+
+  '@svta/cml-drm@1.1.13':
+    resolution: {integrity: sha512-2CPDhnQUahxKW48h1aKuFGmISLONla3WuAhgKprNo7iz/UZaLRVqpgC+6bUu/ZuKxyB+8twxnpEt/STI9TEXBw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@svta/cml-iso-bmff': ^1.0.7
+      '@svta/cml-utils': ^1.7.1
+      '@svta/cml-xml': ^1.2.2
+
+  '@svta/cml-iso-bmff@1.0.7':
+    resolution: {integrity: sha512-pYM60+pcGd8G8USeVKOe4X25FdmKd4ihTLQWRszxSE/E0I/SFugqeexdlXyBiJbOhkzc8PFceIWv+RvrB9+NDw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@svta/cml-utils': ^1.6.2
+
+  '@svta/cml-utils@1.8.0':
+    resolution: {integrity: sha512-BCY/hP8oGrMB5nCDVGA0Pzs5Dek2uwEdhW+9YW8F1YWvIEg1B8xstAMhd64R+BEW71yD81mImF5DA1NcleClJA==}
+    engines: {node: '>=20'}
+
+  '@svta/cml-xml@1.2.3':
+    resolution: {integrity: sha512-eX2hitO5TsTYaPVi/+cvUF4oFyWPw8DUJv7LKSyVM1ffn6fLAGPwdqb267u6V6j36nMMuPZEnol1QXs7HfeNMQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@svta/cml-utils': ^1.8.0
 
   '@types/chai@5.2.3':
     resolution: {integrity: sha512-Mw558oeA9fFbv65/y4mHtXDs9bPnFMZAL/jxdPFUpOHHIXX91mcgEHbS5Lahr+pwZFR8A7GQleRWeI6cGFC2UA==}
@@ -1562,6 +1598,22 @@ snapshots:
 
   '@rollup/rollup-win32-x64-msvc@4.59.0':
     optional: true
+
+  '@svta/cml-drm@1.1.13(@svta/cml-iso-bmff@1.0.7(@svta/cml-utils@1.8.0))(@svta/cml-utils@1.8.0)(@svta/cml-xml@1.2.3(@svta/cml-utils@1.8.0))':
+    dependencies:
+      '@svta/cml-iso-bmff': 1.0.7(@svta/cml-utils@1.8.0)
+      '@svta/cml-utils': 1.8.0
+      '@svta/cml-xml': 1.2.3(@svta/cml-utils@1.8.0)
+
+  '@svta/cml-iso-bmff@1.0.7(@svta/cml-utils@1.8.0)':
+    dependencies:
+      '@svta/cml-utils': 1.8.0
+
+  '@svta/cml-utils@1.8.0': {}
+
+  '@svta/cml-xml@1.2.3(@svta/cml-utils@1.8.0)':
+    dependencies:
+      '@svta/cml-utils': 1.8.0
 
   '@types/chai@5.2.3':
     dependencies:
