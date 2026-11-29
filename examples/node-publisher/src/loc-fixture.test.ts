@@ -1,3 +1,4 @@
+import type { PublicationOwner } from '../../shared/publication-state.js';
 import { describe, expect, it, vi } from 'vitest';
 import { parseLocHeaders } from '@openmoq/loc';
 import { prepareLocTrack, locFrameProperties, publishLocFixture } from './loc-fixture.js';
@@ -5,6 +6,7 @@ import type { LoadedTrack, LoadedFixture } from './fixture.js';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import { videoInit, buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../../packages/locmaf/test-support/cmaf.js';
 import { concat, fullBox, isoBox, u32, ascii } from '../../../packages/locmaf/test-support/bytes.js';
+import { rebaseTfdtCopy } from './cmaf-loop-rebase.js';
 
 function opusTrack(): LoadedTrack {
   const entryFields = new Uint8Array(28);
@@ -27,10 +29,13 @@ function connection() {
   const streams = new Map<number, { alias: bigint; group: bigint; subgroup: bigint; options: unknown }>();
   const sent: { stream: number; object: bigint; payload: Uint8Array; properties?: Uint8Array; time: number }[] = [];
   const closed: number[] = [];
+  const publications = new Map<bigint, PublicationOwner>();
   let request = 0n;
   const conn = {
+    setLargestLocationProvider() {},
+    session: { draftVersion: 18, getOutgoingPublish: (id: bigint) => publications.get(id), getIncomingSubscription: () => undefined },
     onMessage: undefined as ((m: { type: string; requestId: bigint }) => void) | undefined,
-    async publish() { const id = request++; setTimeout(() => conn.onMessage?.({ type: 'REQUEST_OK', requestId: id }), 0); return id; },
+    async publish(trackNamespace: Uint8Array[], trackName: Uint8Array, trackAlias: bigint) { const id = request++; publications.set(id, { isTerminated: false, trackNamespace, trackName, trackAlias }); setTimeout(() => conn.onMessage?.({ type: 'REQUEST_OK', requestId: id }), 0); return id; },
     async openSubgroup(alias: bigint, group: bigint, subgroup: bigint, options: unknown) {
       const stream = streams.size + 1; streams.set(stream, { alias, group, subgroup, options }); return stream;
     },
@@ -83,6 +88,7 @@ describe('prepared LOC samples', () => {
       const catalog = JSON.parse(new TextDecoder().decode(recorded.sent[0]!.payload));
       expect(catalog.version).toBe('1');
       expect(catalog.tracks.map((t: { packaging: string }) => t.packaging)).toEqual(['loc', 'loc']);
+      expect(catalog.tracks.map((t: { renderGroup: number }) => t.renderGroup)).toEqual([1, 1]);
       expect(catalog.tracks.every((t: object) => !('initRef' in t) && !('initData' in t))).toBe(true);
       const videoSent = recorded.sent.filter((s) => recorded.streams.get(s.stream)!.alias === 11n);
       const audioSent = recorded.sent.filter((s) => recorded.streams.get(s.stream)!.alias === 12n);
@@ -99,6 +105,33 @@ describe('prepared LOC samples', () => {
       expect(videoStreams.map((s) => (s.options as { endOfGroup: boolean }).endOfGroup)).toEqual([false, true, false, true, false, true, false, true]);
       expect(new Set(recorded.closed)).toEqual(new Set(recorded.streams.keys()));
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([0, 2])('retains an explicit per-track renderGroup %s and the fixture default for other tracks', async renderGroup => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const original = video(), tracks = [{ ...original, meta: { ...original.meta, renderGroup } }, opusTrack()];
+      const fixture: LoadedFixture = { manifest: { namespace: ['test'], renderGroup: 1, chunkDurationMs: 500,
+        tracks: tracks.map(track => track.meta) }, tracks };
+      const recorded = connection(), publishing = publishLocFixture(recorded.conn, fixture, 4, 'media', 1);
+      await vi.runAllTimersAsync(); await publishing;
+      const catalog: { tracks: Array<{ renderGroup: number }> } = JSON.parse(new TextDecoder().decode(recorded.sent[0]!.payload));
+      expect(catalog.tracks.map(track => track.renderGroup)).toEqual([renderGroup, 1]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('retains a raw media origin only with explicit opt-in: %s', preserveMediaTimeOrigin => {
+    const original = video(), delta = 90n * 90000n;
+    const shifted = { ...original, meta: { ...original.meta, preserveMediaTimeOrigin },
+      chunks: original.chunks.map(chunk => rebaseTfdtCopy(chunk, delta)) };
+    const prepared = prepareLocTrack(shifted), frame = prepared.groups[1]!.frames[0]!;
+    expect(prepared.spanTicks).toBe(15000n); expect(frame.offsetTicks).toBe(7500n);
+    const headers = parseLocHeaders(locFrameProperties(prepared, frame, 1, 4, 'media', epoch), wire);
+    expect(headers.timestamp).toBe((preserveMediaTimeOrigin ? delta : 0n) + 22500n);
+    expect(headers.captureTimestamp).toBe((preserveMediaTimeOrigin ? 90_000_000n : 0n) + 250000n);
+    // Wall-clock mode and pacing still use relative offsets, regardless of this media-time opt-in.
+    expect(parseLocHeaders(locFrameProperties(prepared, frame, 1, 4, 'wall-clock', epoch), wire).captureTimestamp)
+      .toBe(epoch + 250000n);
   });
 
   it('paces the full final Opus packet rather than carrying MP4 end trimming into LOC', () => {
@@ -137,6 +170,21 @@ describe('prepared LOC samples', () => {
     const headers = parseLocHeaders(locFrameProperties(prepared, { offsetTicks: 0n, independent: true }, 0, 4, 'wall-clock', epoch), wire);
     expect(headers).toMatchObject({ version: 4, timestamp: epoch, captureTimestamp: epoch, timestampIsWallClock: true });
     expect(headers.timescale).toBeUndefined();
+  });
+
+  it('carries the catalog codec as the LOC-05 Codec String on every object', () => {
+    for (const track of [video(), opusTrack()]) {
+      const prepared = prepareLocTrack(track);
+      for (const independent of [true, false]) {
+        const headers = parseLocHeaders(locFrameProperties(prepared, { offsetTicks: 0n, independent }, 0, 5, 'media', epoch), wire);
+        expect(headers).toMatchObject({ version: 5, codecString: track.meta.codec });
+      }
+    }
+  });
+
+  it('emits no Codec String before LOC-05', () => {
+    const prepared = prepareLocTrack(video());
+    expect(parseLocHeaders(locFrameProperties(prepared, { offsetTicks: 0n, independent: true }, 0, 4, 'media', epoch), wire).codecString).toBeUndefined();
   });
 
   it('rejects media time for LOC-01 before anything can be emitted', () => {

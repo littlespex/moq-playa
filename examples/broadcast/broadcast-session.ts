@@ -1,3 +1,5 @@
+import { RequestError, RequestError18, RequestError22, RequestError23 } from '@openmoq/transport';
+import { publicationState, type PublicationConnection } from '../shared/publication-state.js';
 /**
  * One broadcast generation, session-local and DOM-free.
  *
@@ -15,9 +17,10 @@ import { MediaPublisher } from './media-publisher.js';
 import type { MediaPublishConnection, MediaPublisherOptions } from './media-publisher.js';
 
 /** The subset of MoqtConnection a broadcast generation uses. */
-export interface BroadcastSessionConnection extends MediaPublishConnection {
+export interface BroadcastSessionConnection extends MediaPublishConnection, PublicationConnection {
   acceptSubscribe(requestId: unknown, alias: unknown): Promise<void>;
   rejectSubscribe(requestId: unknown, errorCode: unknown, reason: string): Promise<void>;
+  rejectFetch(requestId: unknown, errorCode: unknown, reason: string): Promise<void>;
   /** Terminal for a subscription accepted but not servable (catalog transaction). */
   publishDone(requestId: unknown, statusCode: unknown, reason: string): Promise<void>;
   close(): Promise<void>;
@@ -70,9 +73,26 @@ export class BroadcastSession {
       assertPositiveFinite(opts.shutdownGraceMs, 'shutdownGraceMs');
     }
     this.connection = connection;
+    publicationState(connection);
     this.opts = opts;
     this.wrapInt = opts.publisher.wrapInt;
-    this.publisher = new MediaPublisher(connection, opts.publisher);
+    // The catalog's codecs ride as the LOC-05 Codec String unless the caller set them.
+    this.publisher = new MediaPublisher(connection, {
+      ...opts.publisher,
+      onObject: (alias, group, object) => publicationState(connection).sent(alias, group, object),
+      codecStrings: {
+        video: opts.catalog.videoCodec,
+        ...(opts.catalog.audio ? { audio: 'opus' } : {}),
+        ...opts.publisher.codecStrings,
+      },
+    });
+  }
+
+  /** d22 §3.2: every FETCH needs a response; this publisher retains no history. */
+  handleFetch(requestId: bigint): void {
+    const codes = { 14: RequestError, 16: RequestError, 18: RequestError18, 22: RequestError22, 23: RequestError23 };
+    void this.connection.rejectFetch(this.wrapInt(requestId), codes[this.opts.publisher.draft].NOT_SUPPORTED, 'FETCH is not supported')
+      .catch(error => this.safeLog(`Failed to reject FETCH: ${(error as Error)?.message ?? error}`));
   }
 
   /**
@@ -91,12 +111,13 @@ export class BroadcastSession {
       this.safeLog(`Failed to serve "${trackName}" subscription: ${(err as Error)?.message ?? err}`);
     };
 
+    if (trackName === 'catalog' || trackName === 'video' || trackName === 'audio') publicationState(this.connection).bind(requestId, alias);
     if (trackName === 'catalog') {
       // Catalog publication is SESSION-OWNED work: tracked so shutdown()
       // accounts for it; the retired-guard keeps a stale completion from
       // touching a replacement generation's UI.
       const work = acceptCatalogSubscribe(
-        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft })
+        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft, onObject: group => publicationState(this.connection).sent(alias, group, 0n) })
         .then((bytes) => {
           this.safeLog(`Catalog published (${bytes} bytes)`);
           if (!this.retired) this.opts.onCatalogPublished?.(bytes);
@@ -135,6 +156,7 @@ export class BroadcastSession {
 
   /** §5.1.1: stop queued publication for the cancelled request; the adapter resets its streams. */
   handleSubscribeClosed(requestId: bigint): void {
+    publicationState(this.connection).remove(requestId);
     for (const [track, subscription] of this.mediaSubscriptions) {
       if (subscription.requestId !== requestId) continue;
       this.mediaSubscriptions.delete(track);
@@ -150,6 +172,7 @@ export class BroadcastSession {
   handleClose(error?: number, reason?: string): void {
     if (this.retired) return;
     this.retired = true;
+    publicationState(this.connection).retire();
     this.mediaSubscriptions.clear();
     this.publisher.retire();
     this.opts.onSessionClosed?.(error, reason);
@@ -199,6 +222,7 @@ export class BroadcastSession {
 
   private async runShutdown(): Promise<void> {
     this.retired = true;
+    publicationState(this.connection).retire();
     this.mediaSubscriptions.clear();
     this.publisher.retire();
 

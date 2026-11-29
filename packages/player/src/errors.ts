@@ -34,6 +34,7 @@ import {
   SVTA_SECONDARY_MANIFEST_PARSE_ERROR,
   SVTA_SEGMENT_PARSE_ERROR,
   SVTA_TRACK_LOAD_ERROR,
+  SVTA_TRACK_SWITCH_ERROR,
   SVTA_VIDEO_DECODE_ERROR,
   type SvtaErrorCode,
 } from '@svta/cml-error-codes';
@@ -104,8 +105,8 @@ export const PlayerErrorCode = {
   /**
    * Buffered-gap recovery was unrecoverable. Two conditions share this
    * code (the error message distinguishes them): a buffered hole exceeded
-   * the MSE adapter's bounded-skip policy and persisted at the playhead,
-   * or a bounded skip was performed but its landing never resumed
+   * the MSE adapter's bounded-skip policy and persisted at the playhead
+   * when live recovery declined or was not possible, or a skip's landing never resumed
    * playback. Either way the stream cannot proceed; the MediaSource must
    * be rebuilt (fresh tune-in). Fatal.
    */
@@ -148,6 +149,8 @@ export const PlayerErrorCode = {
   SUBSCRIPTION_REFUSED: 0x1302,
   /** All media track subscriptions refused — no playable content. @see §9.8 */
   ALL_TRACKS_REFUSED: 0x1303,
+  /** An explicit application selection could not be adopted. */
+  SELECTION_FAILED: 0x1304,
   // 0x1400 reserved: BUFFER_OVERFLOW (when pipeline backpressure lands)
 } as const;
 
@@ -190,6 +193,7 @@ const SVTA_ERROR_CODE_BY_PLAYER_CODE: Readonly<Record<PlayerErrorCodeValue, Svta
   [PlayerErrorCode.LOAD_FAILED]: SVTA_TRACK_LOAD_ERROR,
   [PlayerErrorCode.SUBSCRIPTION_REFUSED]: SVTA_RESOURCE_DENIED,
   [PlayerErrorCode.ALL_TRACKS_REFUSED]: SVTA_MEDIA_UNAVAILABLE,
+  [PlayerErrorCode.SELECTION_FAILED]: SVTA_TRACK_SWITCH_ERROR,
 };
 
 /**

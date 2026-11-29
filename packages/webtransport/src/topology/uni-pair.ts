@@ -1,3 +1,5 @@
+import { setSendOrder } from '../scheduling.js';
+import { finishPublisherTerminal, type PublisherTerminalOptions } from './publisher-terminal.js';
 /**
  * UniPairTopology — draft-18 control-stream topology.
  *
@@ -25,6 +27,8 @@
 
 import {
   createControlCodec,
+  isDraft23,
+  requestStreamDraftOf,
   SessionError as SessionErrorCode,
   SessionState,
   StreamResetCode18,
@@ -119,6 +123,8 @@ export class UniPairTopology {
   private controlReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   /** Invalidates a control-stream open that settles after terminal shutdown. */
   private controlEpoch = 0;
+  /** First terminal owner also governs control streams whose creation resolves late. */
+  private controlShutdown: 'reset' | 'release' | undefined;
   /** Owns the shared incoming-unidirectional-stream accept loop after setup. */
   private incomingUniRouter: IncomingUniRouter | null = null;
 
@@ -132,12 +138,17 @@ export class UniPairTopology {
    *  acts on the result (transition to DRAINING, or close on a violation). */
   onControlMessage?: (message: DecodedControlMessage) => void | Promise<void>;
 
+  /** Initial SETUP observation; separate from the post-SETUP control channel. */
+  onSetupCreated?: (message: ControlMessage, length: number) => void;
+  onSetupParsed?: (message: DecodedControlMessage) => void;
+
   /** Called when the control stream violates its draft-18 lifecycle AFTER SETUP:
    *  a message assigned to a Request stream (§3.3; §10 Table 5), a decode failure,
    *  or a FIN/close (the control stream MUST stay open for the session, §3.3). The owner
    *  MUST close the session with PROTOCOL_VIOLATION — this is fatal, NOT a per-stream
-   *  error routed through {@link onStreamError}. */
-  onControlStreamViolation?: (reason: string) => void;
+   *  error routed through {@link onStreamError}. `code` is the more specific
+   *  draft-23 close code (§12.2), when one applies. */
+  onControlStreamViolation?: (reason: string, code?: number) => void;
 
   /**
    * Called for a subgroup, FETCH, or PADDING stream classified by
@@ -182,7 +193,7 @@ export class UniPairTopology {
   onRequestClosed?: (requestId: bigint, disposition: 'fin' | 'reset' | 'goaway') => void | Promise<void>;
 
   constructor(private readonly session: Session) {
-    this.version = session.draftVersion === 22 ? 22 : 18;
+    this.version = requestStreamDraftOf(session.draftVersion);
     this.codec = createControlCodec(this.version);
   }
 
@@ -276,14 +287,24 @@ export class UniPairTopology {
     // control messages rather than FIN-ing after SETUP.
     let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
     try {
-      writer = (await transport.createUnidirectionalStream()).getWriter();
+      const writable = await transport.createUnidirectionalStream();
+      setSendOrder(writable, 1024, this.session);
+      writer = writable.getWriter();
       if (this.controlOpenInvalid(epoch)) {
         throw new Error('UniPairTopology: control stream opened after session termination');
       }
       this.controlWriter = writer;
       for (const action of actions) {
         if (action.type === 'send_control') {
-          await writer.write(this.codec.encode(action.message));
+          const encoded = this.codec.encode(action.message);
+          if (this.controlOpenInvalid(epoch)) {
+            throw new Error('UniPairTopology: connection closed during SETUP');
+          }
+          this.onSetupCreated?.(action.message, encoded.byteLength);
+          if (this.controlOpenInvalid(epoch)) {
+            throw new Error('UniPairTopology: connection closed during SETUP observation');
+          }
+          await writer.write(encoded);
           if (this.controlOpenInvalid(epoch)) {
             throw new Error('UniPairTopology: SETUP write crossed session termination');
           }
@@ -292,12 +313,21 @@ export class UniPairTopology {
     } catch (error) {
       if (this.controlWriter === writer) this.controlWriter = null;
       if (writer) {
-        try { void writer.abort(error).catch(() => {}); } catch { /* stream already closed */ }
+        try {
+          if (this.controlShutdown === 'release') writer.releaseLock();
+          else void writer.abort(error).catch(() => {});
+        } catch { /* stream already closed or released */ }
       }
       throw error;
     }
   }
 
+  /** Retire an unregistered allocation if shutdown crossed its open or hint. */
+  private checkRequestOpen(stream: WebTransportBidirectionalStream, epoch: number): void {
+    if (!this.controlOpenInvalid(epoch)) return;
+    void Promise.allSettled([stream.readable.cancel(), stream.writable.abort()]);
+    throw new Error('Request stream opened after session termination');
+  }
   private controlOpenInvalid(epoch: number): boolean {
     return epoch !== this.controlEpoch || this.session.state === SessionState.CLOSED;
   }
@@ -352,6 +382,15 @@ export class UniPairTopology {
               throw new Error(`UniPairTopology: expected SETUP on the control stream, got ${message.type}`);
             }
             sawSetup = true;
+            // Closed before the observer ran (e.g. while the read was pending):
+            // the observer is not involved, so don't say it was.
+            if (this.controlOpenInvalid(epoch)) {
+              throw new Error('UniPairTopology: connection closed during SETUP');
+            }
+            this.onSetupParsed?.(message);
+            if (this.controlOpenInvalid(epoch)) {
+              throw new Error('UniPairTopology: connection closed during SETUP observation');
+            }
             const actions = this.session.handleControlMessage(message);
             const closeAction = actions.find(
               (action): action is CloseConnectionAction => action.type === 'close_connection',
@@ -371,6 +410,7 @@ export class UniPairTopology {
             // request streams and MUST NOT reach the session's request handler here.
             this.onControlStreamViolation?.(
               `unexpected ${message.type} on the control stream after SETUP (stream assignment: §3.3; §10 Table 5)`,
+              Number(SessionErrorCode.UNEXPECTED_MESSAGE),
             );
             return;
           }
@@ -383,7 +423,8 @@ export class UniPairTopology {
           if (!sawSetup) throw new Error('UniPairTopology: control stream ended before SETUP');
           // §3.3: the control stream MUST NOT be closed during the session — a FIN
           // after SETUP is a protocol violation (the owner skips it if already closed).
-          this.onControlStreamViolation?.('control stream closed (FIN) during the session (§3.3)');
+          this.onControlStreamViolation?.('control stream closed (FIN) during the session (§3.3)',
+            Number(SessionErrorCode.CLOSED_CONTROL_STREAM));
           return;
         }
       }
@@ -394,7 +435,7 @@ export class UniPairTopology {
       } else if (epoch === this.controlEpoch) {
         // A post-SETUP framer/codec decode failure is a fatal control-stream
         // protocol violation (NOT a per-request stream error).
-        this.onControlStreamViolation?.(e.message);
+        this.onControlStreamViolation?.(e.message, e instanceof ProtocolViolationError ? e.code : undefined);
       }
     } finally {
       if (this.controlReader === reader) this.controlReader = null;
@@ -436,7 +477,10 @@ export class UniPairTopology {
       );
     }
     const requestId = message.requestId;
+    const epoch = this.controlEpoch;
     const stream = await transport.createBidirectionalStream();
+    setSendOrder(stream.writable, 512, this.session, requestId);
+    this.checkRequestOpen(stream, epoch);
     const ctx = new RequestStreamContext(stream, this.codec, message.type, requestId);
     this.contexts.set(requestId, ctx);
     // A peer-initiated REQUEST_UPDATE on this stream (§10.9, PUBLISH only) is
@@ -520,7 +564,7 @@ export class UniPairTopology {
       // stream it rode. The UNDERLYING request (SUBSCRIBE / PUBLISH) is therefore
       // gone — reclaim its context and notify the owner so its session state is
       // cleaned, else a later update would target an already-dead writer.
-      await this.terminateRequestContext(existingRequestId);
+      void this.terminateRequestContext(existingRequestId);
       throw err instanceof Error ? err : new Error(String(err));
     }
     return { requestId: message.requestId, response };
@@ -577,12 +621,14 @@ export class UniPairTopology {
    * first (e.g. PUBLISH_DONE on an outbound PUBLISH, draft-18 §10.11). FINs our
    * writable and STOP_SENDINGs the readable, then drops the context. No response
    * is expected for the final message. No-op if no such stream is open.
+   * @param terminal - Experimental termination context carrying a shared binding
+   * reason and reset hook. Optional; existing calls keep their behavior.
    */
-  async finishRequest(requestId: bigint, finalMessage?: ControlMessage): Promise<void> {
+  async finishRequest(requestId: bigint, finalMessage?: ControlMessage, terminal?: PublisherTerminalOptions): Promise<void> {
     const ctx = this.contexts.get(requestId);
     if (!ctx) return;
     this.contexts.delete(requestId);
-    await ctx.finishWith(finalMessage);
+    await ctx.finishWith(finalMessage, terminal);
   }
 
   // ── continuing request streams (SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS) ──
@@ -614,7 +660,10 @@ export class UniPairTopology {
       );
     }
     const requestId = message.requestId;
+    const epoch = this.controlEpoch;
     const stream = await transport.createBidirectionalStream();
+    setSendOrder(stream.writable, 512, this.session, requestId);
+    this.checkRequestOpen(stream, epoch);
     const ctx = new ContinuingRequestStreamContext(stream, this.codec, allowedContinuation, (m, kind) => handler(requestId, m, kind));
     this.continuingContexts.set(requestId, ctx);
     // Clean up the context once the stream ends (either outcome).
@@ -689,24 +738,39 @@ export class UniPairTopology {
    * aggregate incoming-uni source so standalone callers release its reader lock.
    * When the same operation closes the transport, pass `transportClosing`; the
    * backend then remains the sole owner of that aggregate source's terminal
-   * transition. Fire-and-forget teardown (idempotent; safe if already torn down).
+   * transition. For a clean close (`graceful`) the control streams are released
+   * rather than reset too, so the peer sees only the session close; an error
+   * close still resets them, retiring any write in flight. Fire-and-forget
+   * teardown (idempotent; safe if already torn down).
    */
-  shutdown(options: { transportClosing?: boolean } = {}): void {
+  shutdown(options: { transportClosing?: boolean; graceful?: boolean } = {}): void {
     const reason = new Error('session terminated');
+    this.controlShutdown ??= options.transportClosing === true && options.graceful === true ? 'release' : 'reset';
+    const release = this.controlShutdown === 'release';
     const router = this.incomingUniRouter;
     this.incomingUniRouter = null;
-    if (options.transportClosing) router?.retire(reason);
+    if (options.transportClosing) router?.retire(reason, { graceful: release });
     else router?.abort(reason);
     this.controlEpoch++;
+    // Draft 18 §3.3 and draft 22 §6.3 keep control streams open for the session.
+    // On a clean close, the transport ends them with the session; only release
+    // local ownership so a RESET_STREAM or STOP_SENDING cannot reach the peer
+    // first and turn a normal close into PROTOCOL_VIOLATION.
     const controlReader = this.controlReader;
     this.controlReader = null;
     if (controlReader) {
-      try { void controlReader.cancel(reason).catch(() => {}); } catch { /* already closed */ }
+      try {
+        if (release) controlReader.releaseLock();
+        else void controlReader.cancel(reason).catch(() => {});
+      } catch { /* already closed, or a read still pending */ }
     }
     const controlWriter = this.controlWriter;
     this.controlWriter = null;
     if (controlWriter) {
-      try { void controlWriter.abort(reason).catch(() => {}); } catch { /* already closed */ }
+      try {
+        if (release) controlWriter.releaseLock();
+        else void controlWriter.abort(reason).catch(() => {});
+      } catch { /* already closed */ }
     }
     for (const [, ctx] of this.contexts) void ctx.cancel(StreamResetCode18.CANCELLED);
     this.contexts.clear();
@@ -757,6 +821,9 @@ const ALLOWED_RESPONSES: Record<string, ReadonlySet<string>> = {
   PUBLISH: new Set(['REQUEST_OK', 'REQUEST_ERROR']),
   REQUEST_UPDATE: new Set(['REQUEST_OK', 'REQUEST_ERROR']),
 };
+
+/** draft-23 §9.3: the responses to a FETCH. */
+const FETCH_RESPONSES_23: ReadonlySet<string> = new Set(['REQUEST_OK', 'REQUEST_ERROR']);
 
 /** Request types that may OPEN a new bidi request stream (first message). */
 const STREAM_OPENING_REQUESTS: ReadonlySet<string> = new Set([
@@ -897,7 +964,10 @@ class RequestStreamContext {
   ): Promise<{ response: Promise<DecodedControlMessage> }> {
     if (this.cancelled) throw new RequestCancelledError(StreamResetCode18.CANCELLED);
     if (this.failure) throw this.failure;
-    const allowed = ALLOWED_RESPONSES[message.type];
+    // draft-23 §9.3: a FETCH is answered with REQUEST_OK (FETCH_OK is reserved).
+    const allowed = message.type === 'FETCH' && isDraft23(this.codec.version)
+      ? FETCH_RESPONSES_23
+      : ALLOWED_RESPONSES[message.type];
     if (!allowed) {
       throw new Error(`UniPairTopology: no response mapping for request type ${message.type}`);
     }
@@ -955,9 +1025,19 @@ class RequestStreamContext {
    * local PUBLISH_DONE on an outbound PUBLISH (§10.11). Resolves `closed` cleanly;
    * the read loop is suppressed from reporting the teardown as a failure.
    */
-  async finishWith(finalMessage?: ControlMessage): Promise<void> {
+  async finishWith(finalMessage?: ControlMessage, terminal?: PublisherTerminalOptions): Promise<void> {
     if (this.cancelled) return;
     this.cancelled = true; // suppress read-loop errors during teardown
+    if (terminal) {
+      try {
+        await finishPublisherTerminal(this.writer, this.reader,
+          () => finalMessage ? this.writer.write(this.codec.encode(finalMessage)) : Promise.resolve(), terminal);
+      } finally {
+        for (const d of this.queue.splice(0)) d.reject(terminal.reason);
+        this.closedDeferred.resolve();
+      }
+      return;
+    }
     if (finalMessage) {
       try { await this.writer.write(this.codec.encode(finalMessage)); } catch { /* already closed */ }
     }
@@ -1056,11 +1136,8 @@ class RequestStreamContext {
                 'PUBLISH_DONE without a preceding SUBSCRIBE_OK',
               );
             }
-            if (this.queue.length > 0) {
-              throw new ProtocolViolationError(
-                'PUBLISH_DONE while update responses are still outstanding',
-              );
-            }
+            // d18 §10.9.1 / d22 §9.5.1: DONE can cross unanswered updates.
+            for (const pending of this.queue.splice(0)) pending.reject(new RequestCancelledError(StreamResetCode18.CANCELLED));
             this.terminalSeen = true;
             await this.onPeerRequest?.(message);
             if (!this.writerFinished) {

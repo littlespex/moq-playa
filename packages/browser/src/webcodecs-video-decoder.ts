@@ -19,6 +19,7 @@
  */
 
 import type { VideoDecoderLike } from '@openmoq/player';
+import type { VideoRenderTiming } from '@openmoq/playback';
 import type { VideoChunkInit, SourceTimestamp } from '@openmoq/loc';
 import { arrayBufferToHex, encodeBase64 } from '@svta/cml-utils';
 import { createCodecStrategy } from './codec-strategy.js';
@@ -40,6 +41,10 @@ interface DecoderOwner {
   readonly decoder: VideoDecoder;
   readonly renderTimes: Map<number, number>;
   readonly sourceTimes: Map<number, SourceTimestamp | null>;
+  /** Lazy identity metadata, bounded by sourceTimes eviction (256 entries). */
+  inputTokens?: Map<number, object>;
+  /** Lazy producing context, sharing sourceTimes' uniqueness and eviction rules. */
+  outputTimings?: Map<number, VideoRenderTiming | null | undefined>;
   retiredTimestampFloor: number;
   active: boolean;
 }
@@ -69,6 +74,7 @@ export interface WebCodecsVideoDecoderConfig {
 }
 
 export class WebCodecsVideoDecoder implements VideoDecoderLike {
+  readonly supportsOutputTiming = true;
   private decoder: VideoDecoder | null = null;
   private owner: DecoderOwner | null = null;
   private readonly owners = new Set<DecoderOwner>();
@@ -124,8 +130,22 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
 
   // ─── Callbacks ──────────────────────────────────────────────────
 
-  onFrame: ((frame: unknown, renderTimeUs: number, sourceTimestamp?: SourceTimestamp | null) => void) | null = null;
+  onFrame: VideoDecoderLike['onFrame'] = null;
   onError: ((error: Error) => void) | null = null;
+  private queueObservers: Set<() => void> | undefined;
+
+  /** Native queue progress can precede VideoFrames; each observer owns its removal. */
+  observeQueueDepth(observer: () => void): () => void {
+    if (this.destroyed) return () => {};
+    const observers = this.queueObservers ??= new Set();
+    // A registration is distinct even when another uses the same observer.
+    const notify = () => observer();
+    observers.add(notify);
+    return () => {
+      observers.delete(notify);
+      if (!observers.size && this.queueObservers === observers) this.queueObservers = undefined;
+    };
+  }
 
   // ─── VideoDecoderLike ───────────────────────────────────────────
 
@@ -184,6 +204,7 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
     if (codecChanged && this.decoder && this.decoder.state === 'configured') {
       const dyingDecoder = this.decoder;
       const dyingOwner = this.owner!;
+      dyingDecoder.ondequeue = null;
       this.decoder = null; // prevent createDecoder() from closing it
       this.owner = null;
 
@@ -209,7 +230,7 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
    *
    * @see draft-ietf-moq-loc-01 §2 (LOC payload = EncodedVideoChunk.data)
    */
-  decode(chunk: VideoChunkInit, renderTimeUs: number): void {
+  decode(chunk: VideoChunkInit, renderTimeUs: number, inputToken?: object, renderTiming?: VideoRenderTiming): void {
     const owner = this.owner;
     if (this.destroyed || !owner?.active || !this.lastCodec || owner.decoder.state !== 'configured') return;
 
@@ -278,7 +299,19 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
       });
       const source = copySourceTimestamp(chunk, encoded.timestamp);
       if (!owner.active || this.owner !== owner) return;
-      this.rememberSource(owner, encoded.timestamp, source);
+      const unique = this.rememberSource(owner, encoded.timestamp, source);
+      if (renderTiming !== undefined && !owner.outputTimings) {
+        // All earlier inputs in this owner were ordinary. Preserve that fact
+        // when timing collection is armed while some of them still await output.
+        owner.outputTimings = new Map();
+        for (const timestamp of owner.sourceTimes.keys()) owner.outputTimings.set(timestamp, undefined);
+      }
+      if (owner.outputTimings && owner.sourceTimes.has(encoded.timestamp)) {
+        owner.outputTimings.set(encoded.timestamp, unique && Number.isSafeInteger(encoded.timestamp) ? renderTiming : null);
+      }
+      if (inputToken && unique && Number.isSafeInteger(encoded.timestamp)) {
+        (owner.inputTokens ??= new Map()).set(encoded.timestamp, inputToken);
+      }
       if (!owner.renderTimes.has(encoded.timestamp) && owner.renderTimes.size >= MAX_SOURCE_TIMESTAMPS) {
         owner.renderTimes.delete(owner.renderTimes.keys().next().value!);
       }
@@ -290,6 +323,8 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
       if (submittedTimestamp !== undefined && owner.active) {
         if (owner.sourceTimes.has(submittedTimestamp)) owner.sourceTimes.set(submittedTimestamp, null);
         owner.renderTimes.delete(submittedTimestamp);
+        owner.inputTokens?.delete(submittedTimestamp);
+        if (owner.outputTimings?.has(submittedTimestamp)) owner.outputTimings.set(submittedTimestamp, null);
       }
       throw this.enrichError(
         err,
@@ -336,6 +371,7 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
     this.lifecycleRevision++;
     this.onFrame = null;
     this.onError = null;
+    this.queueObservers?.clear(); this.queueObservers = undefined;
     this.retireAllOwners();
   }
 
@@ -364,11 +400,21 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
         owner.renderTimes.delete(timestamp);
         const source = owner.sourceTimes.get(timestamp) ?? null;
         if (owner.sourceTimes.has(timestamp)) owner.sourceTimes.set(timestamp, null);
+        const inputToken = owner.inputTokens?.get(timestamp);
+        owner.inputTokens?.delete(timestamp);
+        // Missing retained association after opt-in is explicitly unavailable,
+        // never permission to apply the current global timeline to old output.
+        const renderTiming = owner.outputTimings
+          ? owner.outputTimings.has(timestamp) ? owner.outputTimings.get(timestamp) : null
+          : undefined;
+        if (owner.outputTimings?.has(timestamp)) owner.outputTimings.set(timestamp, null);
         if (!this.onFrame) {
           frame.close();
           return;
         }
-        this.onFrame(frame, renderTimeUs, source);
+        if (renderTiming !== undefined) this.onFrame(frame, renderTimeUs, source, inputToken, renderTiming);
+        else if (inputToken === undefined) this.onFrame(frame, renderTimeUs, source);
+        else this.onFrame(frame, renderTimeUs, source, inputToken);
       },
       error: (err: DOMException) => {
         if (!owner?.active || this.destroyed) return;
@@ -400,35 +446,71 @@ export class WebCodecsVideoDecoder implements VideoDecoderLike {
     owner = { decoder, renderTimes: new Map(), sourceTimes: new Map(), retiredTimestampFloor: -Infinity, active: true };
     if (this.destroyed || revision !== this.lifecycleRevision) {
       owner.active = false;
+      decoder.ondequeue = null;
       if (decoder.state !== 'closed') decoder.close();
       return false;
     }
     this.owners.add(owner);
     this.owner = owner;
     this.decoder = decoder;
+    // WebCodecs §4.6 queues dequeue when decodeQueueSize decreases, separately
+    // from VideoFrame output (which the native decoder emits in presentation order).
+    decoder.ondequeue = () => {
+      if (!this.ownsQueue(owner, revision)) return;
+      const observers = this.queueObservers;
+      if (!observers) return;
+      let failures: unknown[] | undefined;
+      for (const notify of [...observers]) {
+        if (!this.ownsQueue(owner, revision)) break;
+        if (observers.has(notify)) {
+          try { notify(); } catch (error) { (failures ??= []).push(error); }
+        }
+      }
+      // Match independent native listeners: one exception must not suppress
+      // another current observer's progress. Surface failures after dispatch.
+      if (failures?.length === 1) throw failures[0];
+      if (failures?.length) throw new AggregateError(failures, 'Video queue observers failed');
+    };
     while (this.owners.size > MAX_DECODER_OWNERS) this.retireOwner(this.owners.values().next().value!);
     return !this.destroyed && revision === this.lifecycleRevision;
   }
 
-  private rememberSource(owner: DecoderOwner, timestamp: number, source: SourceTimestamp | null): void {
+  private ownsQueue(owner: DecoderOwner, revision: number): boolean {
+    if (this.destroyed || !owner.active || this.owner !== owner || revision !== this.lifecycleRevision) return false;
+    const configured = owner.decoder.state === 'configured';
+    // A native getter or an earlier observer may synchronously replace ownership.
+    return configured && !this.destroyed && owner.active && this.owner === owner && revision === this.lifecycleRevision;
+  }
+
+  private rememberSource(owner: DecoderOwner, timestamp: number, source: SourceTimestamp | null): boolean {
     if (owner.sourceTimes.has(timestamp)) {
       // Repeated PTS cannot identify an input, even after its first output.
       owner.sourceTimes.set(timestamp, null);
-      return;
+      owner.inputTokens?.delete(timestamp);
+      owner.outputTimings?.set(timestamp, null);
+      return false;
     }
-    if (timestamp <= owner.retiredTimestampFloor) return;
+    if (timestamp <= owner.retiredTimestampFloor) return false;
     if (owner.sourceTimes.size >= MAX_SOURCE_TIMESTAMPS) {
       const oldest = owner.sourceTimes.keys().next().value!;
       owner.retiredTimestampFloor = Math.max(owner.retiredTimestampFloor, oldest);
       owner.sourceTimes.delete(oldest);
+      owner.inputTokens?.delete(oldest);
+      owner.outputTimings?.delete(oldest);
     }
     owner.sourceTimes.set(timestamp, source);
+    return true;
   }
 
   private retireOwner(owner: DecoderOwner): void {
     owner.active = false;
+    owner.decoder.ondequeue = null;
     owner.sourceTimes.clear();
     owner.renderTimes.clear();
+    owner.inputTokens?.clear();
+    delete owner.inputTokens;
+    owner.outputTimings?.clear();
+    delete owner.outputTimings;
     this.owners.delete(owner);
     if (this.owner === owner) {
       this.owner = null;

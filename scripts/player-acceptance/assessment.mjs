@@ -28,7 +28,8 @@ export function assessPlayback(samples, expected = { videoWidth: 640, videoHeigh
   if (samples.some((s) => s.paused || s.seeking || s.visibility !== 'visible')) {
     failures.add('playback-inactive');
   }
-  if (samples.some((s) => s.videoWidth !== expected.videoWidth || s.videoHeight !== expected.videoHeight
+  const videoSizes = expected.videoSizes ?? [{ width: expected.videoWidth, height: expected.videoHeight }];
+  if (samples.some((s) => !videoSizes.some(size => s.videoWidth === size.width && s.videoHeight === size.height)
     || s.markerRgb?.length !== 3 || !s.markerRgb.every(Number.isFinite)
     || !(s.markerRgb[0] < 60 && s.markerRgb[1] > 180 && s.markerRgb[2] < 60))) failures.add('video-identity');
   if (samples.some((s) => s.outputKind === 'video' && Array.isArray(s.bufferedRanges)
@@ -73,4 +74,28 @@ export function assessPlayback(samples, expected = { videoWidth: 640, videoHeigh
     failures.add('audio-identity');
   }
   return { passed: failures.size === 0, failures: [...failures], samples: samples.length, durationMs };
+}
+
+/** Compare a public snapshot to native samples bracketing that same read. */
+export function assessPlaybackQuality(measurement, hasMseVideo) {
+  const failures = [];
+  const { before, reported, after } = measurement ?? {};
+  if (!hasMseVideo) {
+    if (reported !== null) failures.push('quality-without-mse-video');
+    return { passed: failures.length === 0, failures };
+  }
+  const valid = value => value && Number.isSafeInteger(value.totalVideoFrames)
+    && value.totalVideoFrames >= 0 && value.totalVideoFrames <= 0xffffffff
+    && Number.isSafeInteger(value.droppedVideoFrames) && value.droppedVideoFrames >= 0
+    && value.droppedVideoFrames <= value.totalVideoFrames
+    && value.displayedVideoFrames === value.totalVideoFrames - value.droppedVideoFrames
+    && Number.isFinite(value.creationTimeMs) && value.creationTimeMs >= 0;
+  if (![before, reported, after].every(valid)) failures.push('invalid-or-unavailable-quality');
+  else {
+    for (const field of ['totalVideoFrames', 'droppedVideoFrames', 'displayedVideoFrames', 'creationTimeMs']) {
+      if (reported[field] < before[field] || reported[field] > after[field]) failures.push(`quality-outside-native-${field}`);
+    }
+    if (after.totalVideoFrames === 0) failures.push('native-quality-never-progressed');
+  }
+  return { passed: failures.length === 0, failures };
 }

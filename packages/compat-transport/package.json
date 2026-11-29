@@ -1,6 +1,6 @@
 {
   "name": "@moqt/transport",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Compatibility re-export of @openmoq/transport. Use @openmoq/transport for new integrations.",
   "license": "Apache-2.0",
   "author": "OpenMOQ (https://github.com/openmoq)",
@@ -11,6 +11,10 @@
     ".": {
       "types": "./index.d.ts",
       "import": "./index.js"
+    },
+    "./trace-recorder": {
+      "types": "./trace-recorder.d.ts",
+      "import": "./trace-recorder.js"
     },
     "./browser": {
       "types": "./browser.d.ts",
