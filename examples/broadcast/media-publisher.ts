@@ -68,14 +68,22 @@ export interface AudioChunkMeta {
 }
 
 export interface MediaPublisherOptions {
+  onObject?: (alias: bigint, group: bigint, object: bigint) => void;
   /** Wraps a bigint as the wire integer type (the example passes `varint`). */
   wrapInt: (n: bigint) => unknown;
   /** NEGOTIATED MoQT draft — selects the LOC wire profile and, on draft 18+,
    *  the mandatory FIRST_OBJECT subgroup bit. Typed (not `number`) so an
    *  unsupported draft cannot silently inherit draft-16 LOC behavior. */
   draft: DraftVersion;
-  /** LOC draft to emit: 1 (default) or 4. */
+  /** LOC draft to emit: 1 (default), 4 or 5. */
   locVersion?: LocVersion;
+  /**
+   * WebCodecs codec strings for the LOC-05 Codec String property, which rides
+   * on every object of the track. Ignored for LOC-01 and LOC-04. Pass the
+   * strings the catalog advertises so the two agree.
+   * @see draft-ietf-moq-loc-05 §2.3.1.3
+   */
+  codecStrings?: { video?: string; audio?: string };
   /**
    * Wall clock in microseconds since the Unix epoch, used to anchor each
    * track's capture timestamp. Injectable for tests. Default:
@@ -100,7 +108,7 @@ export interface MediaPublisherOptions {
 }
 
 /** Drafts whose wire behavior this publisher implements explicitly. */
-const SUPPORTED_DRAFTS: readonly DraftVersion[] = [14, 16, 18, 22];
+const SUPPORTED_DRAFTS: readonly DraftVersion[] = [14, 16, 18, 22, 23];
 
 /** Validate a queue bound: NaN/Infinity would disable backpressure entirely
  *  and a non-positive or fractional cap has no coherent meaning. */
@@ -118,6 +126,7 @@ export class MediaPublisher {
   private readonly wrapInt: (n: bigint) => unknown;
   private readonly draft: DraftVersion;
   private readonly locVersion: LocVersion;
+  private readonly codecStrings: { video?: string; audio?: string };
   private readonly wallClockUs: () => number;
   /** Per-track WebCodecs-to-wall-clock offset, fixed at the first capture observation. */
   private videoTsOffsetUs: number | null = null;
@@ -159,7 +168,7 @@ export class MediaPublisher {
   /** Every subgroup close ever initiated — drain() waits for all of them. */
   private readonly pendingCloses = new Set<Promise<void>>();
 
-  constructor(connection: MediaPublishConnection, options: MediaPublisherOptions) {
+  constructor(connection: MediaPublishConnection, private readonly options: MediaPublisherOptions) {
     // Validate before any state exists: a NaN/Infinity bound would silently
     // disable backpressure, and an unsupported draft would silently emit
     // draft-16 LOC bytes on a session that negotiated something else.
@@ -173,7 +182,8 @@ export class MediaPublisher {
     this.wrapInt = options.wrapInt;
     this.draft = options.draft;
     this.locVersion = options.locVersion ?? 1;
-    if (this.locVersion !== 1 && this.locVersion !== 4) throw new Error('Unsupported LOC version');
+    if (this.locVersion !== 1 && this.locVersion !== 4 && this.locVersion !== 5) throw new Error('Unsupported LOC version');
+    this.codecStrings = options.codecStrings ?? {};
     this.wallClockUs = options.wallClockUs ?? (() => Date.now() * 1000);
     this.onError = options.onError ?? (() => {});
     this.onCounts = options.onCounts ?? null;
@@ -377,6 +387,12 @@ export class MediaPublisher {
     if (!this.stopped) this.toWallClockUs(track, timestampUs);
   }
 
+  /** The LOC-05 Codec String of a track; no other LOC version carries one. */
+  private codecStringFor(track: 'video' | 'audio'): { codecString?: string } {
+    const codecString = this.codecStrings[track];
+    return this.locVersion === 5 && codecString ? { codecString } : {};
+  }
+
   private locOptions() {
     return { wireProfile: locWireProfileForDraft(this.draft), locVersion: this.locVersion };
   }
@@ -411,6 +427,7 @@ export class MediaPublisher {
         temporalId: 0,
       },
       ...(meta.videoConfig ? { videoConfig: meta.videoConfig } : {}),
+      ...this.codecStringFor('video'),
     }, this.locOptions());
   }
 
@@ -448,6 +465,7 @@ export class MediaPublisher {
     if (this.videoStreamId === null) return;
 
     try {
+      this.options.onObject?.(alias, this.videoGroupId, this.videoObjectId);
       await this.connection.sendObject(
         this.videoStreamId, this.wrapInt(this.videoObjectId), data, this.videoExtensions(meta));
     } catch (err) {
@@ -472,6 +490,7 @@ export class MediaPublisher {
     if (alias === null) return;
     const extensions = encodeLocHeaders({
       captureTimestamp: this.toWallClockUs('audio', meta.timestampUs),
+      ...this.codecStringFor('audio'),
     }, this.locOptions());
     // Audio: one object per group (independently decodable, LOC §4.1);
     // audio gets higher priority (lower value) than video.
@@ -484,6 +503,7 @@ export class MediaPublisher {
       return;
     }
     try {
+      this.options.onObject?.(alias, groupId, 0n);
       await this.connection.sendObject(streamId, this.wrapInt(0n), data, extensions);
     } catch (err) {
       this.trackClose(streamId); // best-effort terminal cleanup for the failed stream

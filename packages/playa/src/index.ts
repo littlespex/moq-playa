@@ -13,8 +13,8 @@
 
 export { Player } from './player.js';
 export { catToken, AuthorizationError } from '@openmoq/player';
-export type { PlayerAuthorization, AuthorizationToken, AuthorizationProvider, AuthorizationContext, AuthorizationOperation, VideoPresentation } from '@openmoq/player';
-export type { PlayerOptions, Level, AudioTrack, PlayerStats, PlayerState } from './types.js';
+export type { PlayerAuthorization, AuthorizationToken, AuthorizationProvider, AuthorizationContext, AuthorizationOperation, VideoPresentation, VideoPlaybackQualityStats, VideoPresentationObservation, AudioSelectionOptions, AudioTimelineReference, MediaSelectionOptions, MediaTimelineAnchor, MediaTimelineReference } from '@openmoq/player';
+export type { PlayerOptions, Level, AudioTrack, PlayerStats, PlayerState, Program, View } from './types.js';
 export type {
   PlayerEventMap,
   ReadyEvent,
@@ -25,6 +25,8 @@ export type {
   VolumechangeEvent,
   LevelsloadedEvent,
   QualitychangeEvent,
+  AudiochangeEvent,
+  AudiochangefailedEvent,
   StallEvent,
   ErrorEvent,
   StatechangeEvent,

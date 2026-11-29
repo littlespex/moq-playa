@@ -20,9 +20,10 @@ import type {
   RecoveryController,
   DecoderFeedback,
 } from '@openmoq/playback';
-import type { MoqtPlayerConfig } from './config.js';
+import type { FrameOutputAdapters, MoqtPlayerConfig } from './config.js';
+import type { CatalogTrack } from '@openmoq/msf';
 import type { MediaSourceLike } from './interfaces.js';
-import { CommandDispatcher } from './command-dispatcher.js';
+import { CommandDispatcher, type ConfiguredDecoder } from './command-dispatcher.js';
 import type { LoggerLike } from './logger.js';
 import type { LocDiagnosticKind } from './stats.js';
 import { RenderCushionSmoother } from './render-cushion.js';
@@ -108,6 +109,8 @@ export interface PipelineSet {
   recoveryController: RecoveryController;
   commandDispatcher: CommandDispatcher | null;
   mediaSource: MediaSourceLike | null;
+  /** Actual adapters, for checking fresh output ownership before wiring callbacks. */
+  frameOutput?: Readonly<FrameOutputAdapters>;
   /**
    * READ-ONLY view of the SMOOTHED render cushion (µs) last applied to LOC
    * video render times and audio scheduling — slew-limited and clamped,
@@ -122,6 +125,8 @@ export interface PipelineEventContext {
   emitEvent: (event: Record<string, unknown>) => void;
   log: LoggerLike;
   syncController: SyncController | null;
+  /** Player-owned input retirement and clock rearming, when supplied. */
+  resetSync?: () => void;
   syncResetThisTick: boolean;
   setSyncResetThisTick: (value: boolean) => void;
   recoveryHook: (action: RecoveryAction) => RecoveryAction | null;
@@ -135,7 +140,7 @@ export interface PipelineEventContext {
 
 /** Callbacks for handleRecoveryAction. */
 export interface RecoveryCallbacks {
-  onQualityReduced: (newTrack: { name: string; codec?: string; bitrate?: number; width?: number; height?: number }) => void;
+  onQualityReduced: (newTrack: CatalogTrack) => void;
   onResubscribe: (mediaType: 'video' | 'audio', startGroup?: bigint) => void;
   onTerminate: (reason: string) => void;
 }
@@ -179,6 +184,7 @@ export function createPipelines(
   trackInfo: TrackInfo,
   callbacks: PipelineCallbacks,
   handshakeRttMs?: number,
+  preparedFrameOutput?: Readonly<FrameOutputAdapters>,
 ): PipelineSet {
   let mediaSource: MediaSourceLike | null = null;
 
@@ -221,24 +227,29 @@ export function createPipelines(
     driftThresholdUs: playbackConfig.driftThresholdUs,
     dropThresholdUs: config.lateFrameThresholdMs! * 1000,
     clock,
-    targetLatencyMs: config.targetLatencyMs,
-    maxCatchUpRate: config.maxCatchUpRate,
-    catchUpThresholdMs: config.catchUpThresholdMs,
-    catchUpRecoveryMs: config.catchUpRecoveryMs,
   }));
 
-  const recoveryController = config.createRecoveryController?.(clock)
-    ?? new DefaultRecoveryController({
+  // The default controller's windowed escalation — the only path by which
+  // stalls reduce quality — is disabled until it has a clock.
+  const recoveryController = config.createRecoveryController?.(clock) ?? (() => {
+    const recovery = new DefaultRecoveryController({
       gapEscalationThreshold: config.maxConsecutiveGaps!,
       maxDecodeErrors: config.maxDecodeErrors!,
     });
+    recovery.setClock(clock);
+    return recovery;
+  })();
 
   // ── CommandDispatcher + browser adapters ────────────────────────
   // Only create WebCodecs adapters for LOC media types — CMAF goes through MSE.
-  const videoDecoder = !hasCmafVideo ? config.createVideoDecoder?.() : undefined;
-  const audioDecoder = !hasCmafAudio ? config.createAudioDecoder?.() : undefined;
-  const renderer    = !hasCmafVideo ? config.createRenderer?.()     : undefined;
-  const audioOutput = !hasCmafAudio ? config.createAudioOutput?.()  : undefined;
+  const videoDecoder = !hasCmafVideo
+    ? preparedFrameOutput ? preparedFrameOutput.videoDecoder : config.createVideoDecoder?.() : undefined;
+  const audioDecoder = !hasCmafAudio
+    ? preparedFrameOutput ? preparedFrameOutput.audioDecoder : config.createAudioDecoder?.() : undefined;
+  const renderer = !hasCmafVideo
+    ? preparedFrameOutput ? preparedFrameOutput.renderer : config.createRenderer?.() : undefined;
+  const audioOutput = !hasCmafAudio
+    ? preparedFrameOutput ? preparedFrameOutput.audioOutput : config.createAudioOutput?.() : undefined;
 
   let commandDispatcher: CommandDispatcher | null = null;
 
@@ -246,9 +257,12 @@ export function createPipelines(
   // scheduling. Gap detection continues to use the raw value.
   const hasLoc = (trackInfo.video !== undefined && !hasCmafVideo)
     || (trackInfo.audio !== undefined && !hasCmafAudio);
-  const cushionFloorUs = handshakeRttMs !== undefined && handshakeRttMs < 5
+  const cushionFloorUs = preparedFrameOutput ? 0 : handshakeRttMs !== undefined && handshakeRttMs < 5
     ? 50_000 : 200_000;
-  const renderCushion = hasLoc ? new RenderCushionSmoother({ floorUs: cushionFloorUs }, clock) : null;
+  // An owned historical graph already retains its independently decoded
+  // target. A live-network startup cushion would delay a paused preview with
+  // no running render loop; later pictures still follow the source cadence.
+  const renderCushion = hasLoc && !preparedFrameOutput ? new RenderCushionSmoother({ floorUs: cushionFloorUs }, clock) : null;
 
   if (videoDecoder || audioDecoder) {
     commandDispatcher = new CommandDispatcher(defined({
@@ -329,6 +343,7 @@ export function createPipelines(
       onCommand: (cmd) => callbacks.onCommand(cmd),
       onEvent: (evt) => callbacks.onEvent('audio', evt),
       recovery: recoveryController,
+      getAudioPlayoutDelayUs: () => renderCushion?.preview(videoPipeline?.effectiveGapTimeoutUs) ?? cushionFloorUs,
     });
   }
 
@@ -339,11 +354,12 @@ export function createPipelines(
     recoveryController,
     commandDispatcher,
     mediaSource,
-    ...(renderCushion ? {
+    frameOutput: Object.freeze(defined({ videoDecoder, renderer, audioDecoder, audioOutput })),
+    ...(hasLoc ? {
       // Observability contract: PEEK the smoothed value. Only the scheduling
       // paths (video recompute, audio getPlaybackDelayUs) advance the
       // smoother — polling player.stats must never mutate playback timing.
-      getRenderCushionUs: () => renderCushion.currentUs,
+      getRenderCushionUs: () => renderCushion?.currentUs ?? 0,
     } : {}),
   };
 }
@@ -401,14 +417,22 @@ export function handlePipelineCommand(
   dispatcher: CommandDispatcher | null,
   _mediaSource: MediaSourceLike | null,
   emitEvent: (event: Record<string, unknown>) => void,
-): void {
+  preparedDecoder?: 'video' | 'audio',
+  isLive?: () => boolean,
+): ConfiguredDecoder | undefined {
+  if (isLive && !isLive()) return;
   const transformed = commandTransform ? commandTransform(cmd) : cmd;
-  if (transformed) {
+  if (transformed && (!isLive || isLive())) {
     emitEvent({
       type: 'decoder_command',
       command: transformed,
     });
-    dispatcher?.dispatch(transformed);
+    if (isLive && !isLive()) return;
+    if (transformed.type === 'reset' && transformed.mediaType === preparedDecoder) {
+      return dispatcher?.dispatch(transformed, { preserveDecoder: true, ...(isLive ? { isCurrent: isLive } : {}) });
+    } else if (isLive && transformed.type === 'configure') {
+      return dispatcher?.dispatch(transformed, { isCurrent: isLive });
+    } else return dispatcher?.dispatch(transformed);
   }
 }
 
@@ -437,7 +461,8 @@ export function handlePipelineEvent(
       ctx.recordDiagnostic?.('skip_forward');
       ctx.log.warn('Skip forward %s group=%s→%s', mediaType, evt.fromGroupId, evt.toGroupId);
       if (!ctx.syncResetThisTick && ctx.syncController) {
-        ctx.syncController.reset();
+        if (ctx.resetSync) ctx.resetSync();
+        else ctx.syncController.reset();
         ctx.setSyncResetThisTick(true);
         ctx.recordDiagnostic?.('sync_reset');
       }
@@ -469,18 +494,6 @@ export function handlePipelineEvent(
       }
       break;
     }
-    case 'catch_up_changed':
-      ctx.log.debug('Catch-up %s rate=%.2f latency=%dms target=%dms',
-        evt.state.active ? 'active' : 'inactive',
-        evt.state.currentRate, evt.state.latencyMs, evt.state.targetMs);
-      ctx.emitEvent({
-        type: 'catch_up_changed',
-        active: evt.state.active,
-        rate: evt.state.currentRate,
-        latencyMs: evt.state.latencyMs,
-        targetMs: evt.state.targetMs,
-      });
-      break;
     case 'keyframe_validation_failed':
       ctx.log.warn('Keyframe validation failed %s group=%s object=%s codec=%s',
         mediaType, evt.groupId, evt.objectId, evt.codec);
@@ -536,7 +549,10 @@ export function handleRecoveryAction(
 ): void {
   switch (action.type) {
     case 'skip_forward':
-      log.warn('Recovery: skip forward %s — flush pipeline and resubscribe from live edge', mediaType);
+      // Whether a fresh subscription start follows is the caller's call (a
+      // stall flushes first and needs one; a gap skip does not), and it is
+      // logged where it is sent.
+      log.warn('Recovery: skip forward %s', mediaType);
       callbacks.onResubscribe(mediaType);
       break;
     case 'reduce_quality':
