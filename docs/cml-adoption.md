@@ -200,8 +200,9 @@ container object whose edited child is a box object (the trun, through
 `writeTrun`) and whose other children are raw boxes (`{ type, bytes }`), which
 `writeChildBoxes` copies unchanged. CML computes every box size. The rewriter
 writes into one cursor of the exact output size (`createIsoBoxWriteCursor`
-with `capacity`), because `writeIsoBoxes` starts at 1024 bytes and grows by
-doubling, which took 3.4 times as long for a 523 KB fragment. The output is identical to the
+with `capacity`) and returns the cursor's buffer. `writeIsoBoxes` grows its
+buffer from 1024 bytes and returns a copy, and with both the rewrite of a
+523 KB fragment took 3.4 times as long. The final copy is most of that cost. The output is identical to the
 hand-written splice for well-formed input. Four differences on unusual input:
 a box between the moof and the mdat is kept (it was dropped), mdat bytes after
 the last declared sample are kept (they were zeroed), a moof or traf with
