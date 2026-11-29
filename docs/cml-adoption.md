@@ -12,7 +12,7 @@ that the Apache-2.0 license and `@svta/cml-abr`'s dash.js notice require.
 
 Versions adopted: `cml-utils` 1.8.0, `cml-error-codes` 0.1.2, `cml-iso-bmff`
 2.0.0, `cml-drm` 1.1.13 (+ peer `cml-xml` 1.2.3). The last three come from the
-`feat/iso-bmff-v2` branch at commit `5161cad`.
+`feat/iso-bmff-v2` branch at commit `86acdb3`.
 
 `cml-iso-bmff` 2.0.0 is not published yet. Until it is, the root
 `package.json` has `pnpm.overrides` that link `@svta/cml-iso-bmff`,
@@ -132,14 +132,14 @@ small `readFields` adapter. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1339 → 1261 lines; track-context.ts 193 → 224.
+**Lines.** mp4-box.ts 1339 → 1236 lines; track-context.ts 193 → 224.
 
 **Per-fragment cost.** Four functions run on every fragment:
 `readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
 `patchBaseMediaDecodeTime`. They are written to read only what they need. The
 tfdt lookup seeks straight to the tfdt of the first traf and reads no other
-box. `readSegmentTimeRanges` reads each trun's count and sums its per-sample
-durations with CML's field functions, without one object per sample. A
+box. `readSegmentTimeRanges` reads each trun's count and summed per-sample
+durations with CML's `readTrunTotals`, which creates no object per sample. A
 micro-benchmark on Node 24 (1-sample and 30-sample fragments) puts all four
 at or below the cost of the hand-written code they replaced.
 
@@ -202,11 +202,12 @@ bytes and a declared size of 1..7 as truncation instead of throwing or moving
 backwards; reader results that need no cast.
 
 **Resolved upstream during this adoption** (common-media-library pull
-requests 767 to 771, merged into `feat/iso-bmff-v2`): `iterateChildBoxes`
+requests 767 to 772, merged into `feat/iso-bmff-v2`): `iterateChildBoxes`
 and `seekIsoBoxes` replaced the local child-box helpers; `readTrun` checks `sample_count`
 against the box before it allocates; `resolveTrunSamples` resolves tfhd and
 trex defaults and accepts the bare default fields, so mp4-box.ts passes its
-`TfhdDefaults` and `TrexDefaults` straight through.
+`TfhdDefaults` and `TrexDefaults` straight through; `readTrunTotals` replaced
+the local reader that summed a trun's durations.
 
 **Upstream candidates.**
 - `readTfdt` reads an unknown version as version 0, and `readEmsg` returns an

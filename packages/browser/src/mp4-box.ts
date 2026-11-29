@@ -45,9 +45,7 @@ import {
   readTkhd,
   readTrex,
   readTrun,
-  readUint24,
-  readUint32,
-  readUint8,
+  readTrunTotals,
   resolveTrunSamples as resolveCmlTrunSamples,
   seekIsoBox,
   seekIsoBoxes,
@@ -56,6 +54,7 @@ import {
   type TrackFragmentHeaderBox,
   type TrackRunBox,
   type TrackRunSample,
+  type TrackRunTotals,
 } from '@svta/cml-iso-bmff';
 
 /** Read a big-endian uint32 from a Uint8Array at offset. */
@@ -480,54 +479,30 @@ const TRUN_FLAG_SAMPLE_CTO = 0x000800;
  * @returns `{ totalDuration, sampleCount, scored }` — `scored: false`
  *          means no duration source was usable for this trun.
  */
-/** What `readSegmentTimeRanges` needs from one trun. */
-interface TrunDurations {
-  readonly sampleCount: number;
-  /** Sum of the per-sample durations, or null when the trun carries none. */
-  readonly durationSum: bigint | null;
-}
-
 /**
  * Read the sample count and the summed per-sample durations of a trun with
- * CML's field functions, without one object per sample. `readSegmentTimeRanges`
- * runs on every appended fragment and needs nothing else from the trun. The
- * checks match {@link readTrunGuarded}: the count is capped and the sample
- * records must fit the box.
+ * CML's `readTrunTotals`, which creates no object per sample.
+ * `readSegmentTimeRanges` runs on every appended fragment and needs nothing
+ * else from the trun. CML rejects sample records that exceed the box, and
+ * this reader applies the same count cap as {@link readTrunGuarded}.
  */
-function readTrunDurations(cursor: BoxCursor): TrunDurations {
-  readUint8(cursor); // version
-  const flags = readUint24(cursor);
-  const sampleCount = readUint32(cursor);
-  if (sampleCount > MAX_TRUN_SAMPLE_COUNT) {
-    throw new RangeError(`trun sample_count ${sampleCount} exceeds ${MAX_TRUN_SAMPLE_COUNT}`);
+function readTrunTotalsCapped(cursor: BoxCursor): TrackRunTotals {
+  const totals = readTrunTotals(cursor);
+  if (totals.sampleCount > MAX_TRUN_SAMPLE_COUNT) {
+    throw new RangeError(`trun sample_count ${totals.sampleCount} exceeds ${MAX_TRUN_SAMPLE_COUNT}`);
   }
-  if ((flags & TRUN_FLAG_DATA_OFFSET) !== 0) readUint32(cursor);
-  if ((flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) !== 0) readUint32(cursor);
-  const hasDuration = (flags & TRUN_FLAG_SAMPLE_DURATION) !== 0;
-  const recordSize = (hasDuration ? 4 : 0)
-    + ((flags & TRUN_FLAG_SAMPLE_SIZE) !== 0 ? 4 : 0)
-    + ((flags & TRUN_FLAG_SAMPLE_FLAGS) !== 0 ? 4 : 0)
-    + ((flags & TRUN_FLAG_SAMPLE_CTO) !== 0 ? 4 : 0);
-  if (sampleCount * recordSize > cursor.end - cursor.pos) {
-    throw new RangeError('trun sample records exceed the box');
-  }
-  if (!hasDuration) return { sampleCount, durationSum: null };
-
-  // The duration is the first field of each record. The sum stays below
-  // 2^53: at most 100 000 samples of at most 2^32 - 1 ticks.
-  const { view, pos } = cursor;
-  let sum = 0;
-  for (let i = 0; i < sampleCount; i++) sum += view.getUint32(pos + i * recordSize);
-  return { sampleCount, durationSum: BigInt(sum) };
+  return totals;
 }
 
 function computeTrunDuration(
-  trun: TrunDurations,
+  trun: TrackRunTotals,
   tfhdDefault: number | undefined,
   trexDefault: number | undefined,
 ): { totalDuration: bigint; sampleCount: number; scored: boolean } {
-  const { sampleCount, durationSum } = trun;
-  if (durationSum !== null) return { totalDuration: durationSum, sampleCount, scored: true };
+  const { sampleCount, totalSampleDuration } = trun;
+  if (totalSampleDuration !== undefined) {
+    return { totalDuration: BigInt(totalSampleDuration), sampleCount, scored: true };
+  }
 
   const fallback = tfhdDefault ?? (trexDefault !== undefined && trexDefault > 0 ? trexDefault : undefined);
   if (fallback === undefined) return { totalDuration: 0n, sampleCount, scored: false };
@@ -586,7 +561,7 @@ export function readSegmentTimeRanges(
     const moof = segment.subarray(pos, pos + size);
     pos += size;
 
-    const trafs = readTrafs(moof, readTrunDurations);
+    const trafs = readTrafs(moof, readTrunTotalsCapped);
     if (!trafs) {
       emit('malformed-moof', `moof at ${moofStart}: a child box is too short for its fields`);
       continue;
