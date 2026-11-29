@@ -18,8 +18,9 @@
  *     behaviour), whereas CML stops before a box that overruns its container.
  *   - `trun` is read through a guard that caps `sample_count`. CML's `readTrun`
  *     already rejects a count whose sample records do not fit the box.
- *   - Sample resolution (`resolveTrunSamples`) keeps Playa's rules: a trex
- *     default of 0 counts as absent and an unresolved field is 0.
+ *   - Sample resolution uses CML's `resolveTrunSamples` with Playa's policy
+ *     on top: a trex default of 0 is not a duration source for the overlap
+ *     check, and an unresolved field is 0.
  *   - The sample-dropping rewriter (`rewriteFragmentDropSamples`) and the
  *     in-place tfdt patch are byte surgery on the original buffer; CML's
  *     writers produce new boxes and have no in-place or splice operations.
@@ -44,9 +45,11 @@ import {
   readTkhd,
   readTrex,
   readTrun,
+  resolveTrunSamples as resolveCmlTrunSamples,
   seekIsoBox,
   type IsoBoxReadCursor,
   type TrackFragmentBaseMediaDecodeTimeBox,
+  type TrackExtendsBox,
   type TrackFragmentHeaderBox,
   type TrackRunBox,
   type TrackRunSample,
@@ -467,8 +470,14 @@ const TRUN_FLAG_SAMPLE_FLAGS = 0x000400;
 const TRUN_FLAG_SAMPLE_CTO = 0x000800;
 
 /**
- * Compute the total sample duration contributed by one parsed trun, using
- * per-sample durations if present, else the supplied defaults.
+ * Compute the total sample duration contributed by one parsed trun. CML's
+ * `resolveTrunSamples` supplies each sample's duration (per-sample value,
+ * else the tfhd default, else the trex default).
+ *
+ * Playa's policy on top: a trex default of 0 is not a duration source. A trex
+ * box always carries the field, and encoders that put durations in tfhd or
+ * trun leave it 0, so a trun whose only source is that 0 is unscored instead
+ * of being scored as zero-length.
  *
  * @returns `{ totalDuration, sampleCount, scored }` — `scored: false`
  *          means no duration source was usable for this trun.
@@ -479,21 +488,17 @@ function computeTrunDuration(
   trexDefault: number | undefined,
 ): { totalDuration: bigint; sampleCount: number; scored: boolean } {
   const sampleCount = trun.samples.length;
-  if ((trun.flags & TRUN_FLAG_SAMPLE_DURATION) !== 0) {
-    let total = 0n;
-    for (const sample of trun.samples) total += BigInt(sample.sampleDuration ?? 0);
-    return { totalDuration: total, sampleCount, scored: true };
-  }
+  const scored = (trun.flags & TRUN_FLAG_SAMPLE_DURATION) !== 0
+    || tfhdDefault !== undefined
+    || (trexDefault !== undefined && trexDefault > 0);
+  if (!scored) return { totalDuration: 0n, sampleCount, scored: false };
 
-  const fallback = tfhdDefault ?? (trexDefault && trexDefault > 0 ? trexDefault : undefined);
-  if (fallback === undefined) {
-    return { totalDuration: 0n, sampleCount, scored: false };
+  const tfhd = tfhdDefault === undefined ? {} : { defaultSampleDuration: tfhdDefault };
+  let totalDuration = 0n;
+  for (const sample of resolveCmlTrunSamples(trun, tfhdBoxOf(tfhd))) {
+    totalDuration += BigInt(sample.sampleDuration ?? trexDefault ?? 0);
   }
-  return {
-    totalDuration: BigInt(sampleCount) * BigInt(fallback),
-    sampleCount,
-    scored: true,
-  };
+  return { totalDuration, sampleCount, scored: true };
 }
 
 /**
@@ -867,34 +872,46 @@ export interface TrunSample {
   readonly flags: number;
 }
 
+/** `defaults` as the tfhd box that CML's `resolveTrunSamples` takes. */
+function tfhdBoxOf(defaults: TfhdDefaults): TrackFragmentHeaderBox {
+  return { type: 'tfhd', version: 0, flags: 0, trackId: 0, ...defaults };
+}
+
+/** `defaults` as the trex box that CML's `resolveTrunSamples` takes. */
+function trexBoxOf(defaults: TrexDefaults): TrackExtendsBox {
+  return { type: 'trex', version: 0, flags: 0, defaultSampleDescriptionIndex: 1, ...defaults };
+}
+
 /**
  * Resolve the samples of a parsed trun against tfhd and trex defaults.
  *
- * Resolution priority (per §8.8.8 / §8.8.7):
- *   - per-sample value in trun (if its flag is set)
- *   - tfhd default (if its flag is set)
- *   - trex default (last resort)
+ * CML's `resolveTrunSamples` applies the priority of §8.8.8 / §8.8.7: the
+ * per-sample value in trun, then the tfhd default, then the trex default.
+ * Playa's policy on top of it:
+ *   - a field that no box supplies is 0,
+ *   - `first_sample_flags` wins for sample 0 even when the trun also carries
+ *     per-sample flags (the spec forbids that combination; CML lets the
+ *     per-sample field win),
+ *   - each sample carries its index and its offset into the mdat payload.
  */
 function resolveTrunSamples(trun: TrunBox, tfhd: TfhdDefaults, trex?: TrexDefaults): TrunSample[] {
-  const defaultDuration = tfhd.defaultSampleDuration
-    ?? (trex && trex.defaultSampleDuration > 0 ? trex.defaultSampleDuration : undefined);
-  const defaultSize = tfhd.defaultSampleSize
-    ?? (trex && trex.defaultSampleSize > 0 ? trex.defaultSampleSize : undefined);
-  const defaultFlags = tfhd.defaultSampleFlags
-    ?? (trex && trex.defaultSampleFlags > 0 ? trex.defaultSampleFlags : undefined);
-
+  const resolved = resolveCmlTrunSamples(trun, tfhdBoxOf(tfhd), trex ? trexBoxOf(trex) : null);
   const out: TrunSample[] = [];
   let mdatOffset = 0;
-  for (let i = 0; i < trun.samples.length; i++) {
-    const sample = trun.samples[i]!;
-    const duration = sample.sampleDuration ?? defaultDuration ?? 0;
-    const size = sample.sampleSize ?? defaultSize ?? 0;
-    // first_sample_flags overrides per-sample/default flags for sample 0
+  for (let i = 0; i < resolved.length; i++) {
+    const sample = resolved[i]!;
+    const size = sample.sampleSize ?? 0;
     const flags = i === 0 && trun.firstSampleFlags !== undefined
       ? trun.firstSampleFlags
-      : sample.sampleFlags ?? defaultFlags ?? 0;
-    const ctsOffset = sample.sampleCompositionTimeOffset ?? 0;
-    out.push({ index: i, mdatOffset, size, duration, ctsOffset, flags });
+      : sample.sampleFlags ?? 0;
+    out.push({
+      index: i,
+      mdatOffset,
+      size,
+      duration: sample.sampleDuration ?? 0,
+      ctsOffset: sample.sampleCompositionTimeOffset,
+      flags,
+    });
     mdatOffset += size;
   }
   return out;

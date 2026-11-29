@@ -131,7 +131,7 @@ small `readFields` adapter. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1339 → 1230 lines; track-context.ts 193 → 224.
+**Lines.** mp4-box.ts 1339 → 1247 lines; track-context.ts 193 → 224.
 
 **Stayed local, and why.**
 - *Top-level segment framing* in `readSegmentTimeRanges`,
@@ -145,11 +145,14 @@ box offset.
   nothing for a trun with no per-sample fields (it returns `sampleCount`
   only). Playa still resolves one sample object per declared sample, so the
   cap stays, and the guard adds empty records for the count-only form.
-- *Sample resolution* (`resolveTrunSamples` in mp4-box.ts): CML now has a
-  function of the same name, but Playa's rules differ and tests pin them. A
-  trex default of 0 counts as absent, `first_sample_flags` wins over a
-  per-sample flags field for sample 0, an unresolved field is 0, and each
-  sample carries its mdat offset.
+- *Sample resolution policy*: the resolution itself goes through CML's
+  `resolveTrunSamples` (per-sample value, tfhd default, trex default). Playa
+  keeps three rules on top, because CML follows the spec literally and tests
+  pin Playa's behaviour. A trex default of 0 is not a duration source for the
+  overlap check (a trex always carries the field, and encoders that use tfhd
+  or trun leave it 0), so such a trun is unscored. An unresolved field is 0.
+  `first_sample_flags` wins for sample 0 even next to per-sample flags, a
+  combination the spec forbids. Each sample also carries its mdat offset.
 - *The in-place tfdt patch* and the *sample-dropping rewriter's* byte surgery
   (`rewriteFragmentDropSamples`, `rewriteTrun`): CML writers produce new boxes
   and have no splice or in-place operation; the rewriter must preserve
@@ -194,7 +197,8 @@ replaced the local `childBoxes` helper; `readTrun` checks `sample_count`
 against the box before it allocates; a reader's `RangeError` carries the type
 and position of the box that failed (`isIsoBoxReadError`);
 `readIsoBoxDeclaredSize` tells a truncated box from a box with a bad size;
-`resolveTrunSamples` resolves tfhd and trex defaults.
+`resolveTrunSamples` resolves tfhd and trex defaults, and mp4-box.ts now
+calls it.
 
 **Upstream candidates.**
 - `readTfdt` reads an unknown version as version 0, and `readEmsg` returns an
