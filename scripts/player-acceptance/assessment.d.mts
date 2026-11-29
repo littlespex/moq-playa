@@ -19,6 +19,11 @@ export interface PlaybackSample {
   frameTimestampUs?: number;
   nativeDrawTimestampUs?: number;
   nativeDrawTimeMs?: number;
+  nativeFrameWidth?: number;
+  nativeFrameHeight?: number;
+  nativeFrameAtMs?: number;
+  audioContextTimeS?: number;
+  nativeTimestampOffsets?: readonly number[];
   videoPresentation?: { frameTimestampUs: string | null; timestampDomain: 'unknown'; renderedAtUs: number } | null;
 }
 
@@ -30,6 +35,7 @@ export interface ExpectedPlayback {
   videoHeight: number;
   audioHz: number;
   videoFps: number;
+  videoSizes?: readonly { width: number; height: number }[];
 }
 
 export function assessPlayback(samples: readonly PlaybackSample[], expected?: ExpectedPlayback): {
@@ -37,4 +43,20 @@ export function assessPlayback(samples: readonly PlaybackSample[], expected?: Ex
   failures: string[];
   samples: number;
   durationMs: number;
+};
+
+export interface PlaybackQualityCounts {
+  readonly totalVideoFrames: number;
+  readonly droppedVideoFrames: number;
+  readonly displayedVideoFrames: number;
+  readonly creationTimeMs: number;
+}
+export interface PlaybackQualityMeasurement {
+  readonly before: PlaybackQualityCounts | null;
+  readonly reported: PlaybackQualityCounts | null;
+  readonly after: PlaybackQualityCounts | null;
+}
+export function assessPlaybackQuality(measurement: PlaybackQualityMeasurement, hasMseVideo: boolean): {
+  passed: boolean;
+  failures: string[];
 };

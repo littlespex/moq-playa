@@ -11,6 +11,7 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { MoqtConnection } from './adapter.js';
+import type { ControlMessage } from '@openmoq/transport';
 import { TransportSim, flush } from './testkit/stream-sim.js';
 import {
   createControlCodec,
@@ -166,18 +167,19 @@ describe('MoqtConnection(18) subgroup stream delivery', () => {
     expect(transport.closeInfo?.closeCode).toBe(0x8);
   });
 
-  it('cancels a stream whose type is still pending when the connection closes', async () => {
+  it.each(['clean', 'error'] as const)('leaves a pending stream type to its %s shutdown owner', async mode => {
     const { conn, transport } = await connected();
     const objects: MoqtObject[] = [];
     conn.onObject = (_sid, object) => objects.push(object);
     const pending = transport.openIncomingUni();
     await flush();
 
-    await conn.close();
+    await conn.close(mode === 'error' ? varint(1n) : undefined);
     await flush();
 
     expect(objects).toEqual([]);
-    expect(pending.readCancelled).toBe(true);
+    // The type is not yet known: this could still be a control stream.
+    expect(pending.readCancelled).toBe(mode === 'error');
   });
 
   it('delivers a subgroup object to onObject (unknown alias → raw onObject)', async () => {
@@ -451,7 +453,8 @@ describe('MoqtConnection(18) FETCH data', () => {
     expect(objs[1]!.kind).toBe('gap');
     expect(objs[1]!.groupId).toBe(1n);
     expect(objs[1]!.objectId).toBe(5n);
-    if (objs[1]!.kind === 'gap') expect(objs[1]!.status).toBe(0x3n);
+    // §11.4.4.2: the objects do not exist; the group has not ended.
+    if (objs[1]!.kind === 'gap') expect(objs[1]!.status).toBe(0x1n);
   });
 
   it('reassembles a fragmented fetch stream (header + objects across chunks)', async () => {
@@ -532,7 +535,7 @@ describe('MoqtConnection(18) FETCH data', () => {
     let closeCode: number | undefined;
     conn.onClose = (code) => { closeCode = code; };
 
-    const reqId = await issueFetch(conn);
+    const reqId = await conn.fetch(ns('a'), nm('1'), { startGroup: 0n, startObject: 0n, endGroup: (1n << 64n) - 1n, endObject: 0n });
     transport.pushIncomingUni(concat(
       fetchHeader(reqId),
       firstFetchObj((1n << 64n) - 1n, 0n, 3, [0xaa]), // group at 2^64-1
@@ -816,6 +819,7 @@ describe('MoqtConnection(18) inbound PUBLISH (§10.10)', () => {
     transport.pushIncomingBidi().push(fetchReqBytes(1n));
     await flush();
 
+    expect(fetchReqId).toBe(1n);
     const sid = await conn.openFetchStream(1n);
     await conn.closeFetchStream(sid); // FIN the one response stream
     // §11.4.4: the single-stream limit survives the FIN — a reopen is still refused
@@ -1007,6 +1011,19 @@ async function publishAccepted(): Promise<{ conn: MoqtConnection; transport: Tra
   return { conn, transport, bidi };
 }
 
+// These metadata-only scenarios own a controlled empty source; no Object is
+// produced before their update. Unknown/retired request identity is not empty.
+function installEmptyUpdateSource(conn: MoqtConnection, requestId: bigint, direction: 'incoming' | 'outgoing'): void {
+  const current = () => direction === 'incoming'
+    ? conn.session.getIncomingSubscription(requestId) : conn.session.getOutgoingPublish(requestId);
+  const owner = current();
+  if (!owner) throw new Error('Fixture publication unavailable');
+  conn.setLargestLocationProvider(id => {
+    if (id !== requestId || current() !== owner || owner.isTerminated) throw new Error('Fixture publication unavailable');
+    return null;
+  });
+}
+
 describe('MoqtConnection(18) inbound PUBLISH — publisher authority (§10.11)', () => {
   it('accepting an inbound PUBLISH does NOT authorize us to publish on that alias', async () => {
     // We are the SUBSCRIBER for an inbound PUBLISH; accepting it must not let us
@@ -1162,7 +1179,8 @@ describe('MoqtConnection(18) inbound PUBLISH lifecycle', () => {
   });
 
   it('peer REQUEST_UPDATE: REQUEST_OK is written on the PUBLISH stream and NO uni control bytes are emitted', async () => {
-    const { transport, bidi } = await publishAccepted();
+    const { conn, transport, bidi } = await publishAccepted();
+    installEmptyUpdateSource(conn, 1n, 'incoming');
     const writtenBefore = bidi.writtenBytes().length;
     const controlBefore = transport.uniOut[0]!.writtenBytes().length;
 
@@ -1178,7 +1196,8 @@ describe('MoqtConnection(18) inbound PUBLISH lifecycle', () => {
   });
 
   it('a peer REQUEST_UPDATE that the session rejects closes the session and writes no success response', async () => {
-    const { transport, bidi } = await publishAccepted();
+    const { conn, transport, bidi } = await publishAccepted();
+    installEmptyUpdateSource(conn, 1n, 'incoming');
     const writtenBefore = bidi.writtenBytes().length;
 
     // Reuse the PUBLISH Request ID (1n) as the update id → DUPLICATE → close.
@@ -1194,7 +1213,7 @@ describe('MoqtConnection(18) inbound PUBLISH lifecycle', () => {
     const { conn, bidi } = await publishAccepted();
     const acceptLen = bidi.writtenBytes().length;
 
-    const p = conn.requestUpdate(1n, { forward: false });
+    const p = conn.requestUpdate(1n, { forward: 0 });
     await flush();
     // REQUEST_UPDATE (0x02) was written on the inbound stream after the accept OK.
     expect(bidi.writtenBytes()[acceptLen]).toBe(0x02);
@@ -1285,6 +1304,7 @@ describe('MoqtConnection(18) inbound SUBSCRIBE (§10.7)', () => {
     bidi.push(subscribeReqBytes(1n));
     await flush();
     await conn.acceptSubscribe(1n, 99n);
+    installEmptyUpdateSource(conn, 1n, 'incoming');
     const before = bidi.writtenBytes().length;
 
     bidi.push(peerUpdateBytes(3n)); // subscriber updates the subscription
@@ -1320,7 +1340,7 @@ describe('MoqtConnection(18) inbound request hardening', () => {
     await conn.acceptSubscribe(1n, 99n);
 
     // We are the publisher of this subscription — we cannot REQUEST_UPDATE it.
-    await expect(conn.requestUpdate(1n, { forward: false })).rejects.toThrow(/no open .*request stream/i);
+    await expect(conn.requestUpdate(1n, { forward: 0 })).rejects.toThrow(/no open .*request stream/i);
   });
 });
 
@@ -2147,7 +2167,7 @@ describe('MoqtConnection(18) outbound PUBLISH (§10.10)', () => {
   it('an omitted PUBLISH_OK FORWARD resumes an initially paused publish', async () => {
     const { conn, transport } = await connected();
     const changes: [bigint, boolean][] = [];
-    conn.onPublishForwardStateChange = (id, forward) => changes.push([id, forward]);
+    conn.onPublishForwardStateChange = (id, forward) => { changes.push([id, forward]); };
 
     const requestId = await conn.publish(ns('a'), nm('vid'), 42n, {
       parameters: new Map([[MessageParam.FORWARD, [varint(0n)]]]),
@@ -2189,6 +2209,7 @@ describe('MoqtConnection(18) outbound PUBLISH (§10.10)', () => {
       type: 'REQUEST_OK', requestId: 0n, parameters: new Map(),
     } as RequestOk));
     await flush();
+    installEmptyUpdateSource(conn, requestId, 'outgoing');
 
     const internal = conn as unknown as {
       uniPair: { writeOnRequest(requestId: bigint, message: unknown): Promise<void> };
@@ -2201,7 +2222,7 @@ describe('MoqtConnection(18) outbound PUBLISH (§10.10)', () => {
       await original(id, message);
     });
     const changes: boolean[] = [];
-    conn.onPublishForwardStateChange = (_id, forward) => changes.push(forward);
+    conn.onPublishForwardStateChange = (_id, forward) => { changes.push(forward); };
 
     transport.bidi[0]!.push(codec18.encode({
       type: 'REQUEST_UPDATE', requestId: 3n,
@@ -2223,6 +2244,7 @@ describe('MoqtConnection(18) outbound PUBLISH (§10.10)', () => {
       type: 'REQUEST_OK', requestId: 0n, parameters: new Map(),
     } as RequestOk));
     await flush();
+    installEmptyUpdateSource(conn, requestId, 'outgoing');
 
     const writeOffset = transport.bidi[0]!.writtenBytes().length;
     let terminal: Promise<void> | undefined;

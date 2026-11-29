@@ -1,3 +1,4 @@
+import { finishPublisherTerminal, type PublisherTerminalOptions } from './publisher-terminal.js';
 /**
  * InboundRequestStreamContext — owns one peer-initiated (inbound) request stream
  * (draft-18 §3.3). The peer opens the stream and sends a first request message
@@ -20,7 +21,7 @@
  * @module
  */
 
-import { ProtocolViolationError, type ControlCodec, type ControlMessage, type DecodedControlMessage } from '@openmoq/transport';
+import { isDraft22, MessageType, ProtocolViolationError, readVarint, type ControlCodec, type ControlMessage, type DecodedControlMessage } from '@openmoq/transport';
 import { ControlStreamFramer } from '../framer.js';
 import type { WebTransportBidirectionalStream } from '../types.js';
 
@@ -74,6 +75,7 @@ export class InboundRequestStreamContext {
   private readFinished = false;
   private failed = false;
   private finishing: Promise<void> | null = null;
+  private draft16Opener: { bytes: Uint8Array; used: number } | undefined;
 
   /** The peer has FINed its sending direction; our response side may remain open. */
   get peerFinished(): boolean { return this.readFinished; }
@@ -89,7 +91,9 @@ export class InboundRequestStreamContext {
     this.writer = stream.writable.getWriter();
     this.reader = stream.readable.getReader();
     this.framer = new ControlStreamFramer(codec);
-    if (codec.version === 22) {
+    // Draft-16 uses additional bidi streams only for namespace requests (§3.3).
+    if (codec.version === 16) this.draft16Opener = { bytes: new Uint8Array(8), used: 0 };
+    if (isDraft22(codec.version)) {
       // STOP_SENDING can arrive after the peer has FINed its other direction.
       // The read loop is then over, so cancellation must also observe writes.
       void this.writer.closed.catch((err: unknown) => this.fail(err));
@@ -111,6 +115,7 @@ export class InboundRequestStreamContext {
    *  message is then a PROTOCOL_VIOLATION. */
   seal(): void {
     this.sealed = true;
+    this.rejectPendingUpdates(new Error('Publication ended'));
   }
 
   /** Send a LOCAL REQUEST_UPDATE; its REQUEST_OK / REQUEST_ERROR resolves the
@@ -140,6 +145,13 @@ export class InboundRequestStreamContext {
     await this.writer.write(this.codec.encode(message));
   }
 
+  async finishPublisher(message: ControlMessage, terminal: PublisherTerminalOptions): Promise<void> {
+    this.aborted = true;
+    this.seal();
+    this.rejectPendingUpdates(terminal.reason);
+    await finishPublisherTerminal(this.writer, this.reader, () => this.writeMessage(message), terminal);
+  }
+
   /** FIN our writable — e.g. after writing PUBLISH_DONE (§10.11). */
   async finish(): Promise<void> {
     this.finishing ??= this.writer.close().catch(() => { /* already closed/aborted */ });
@@ -162,7 +174,7 @@ export class InboundRequestStreamContext {
   }
 
   /** Abort the stream (rejected request / session teardown). Suppresses onFailure. */
-  async abort(): Promise<void> {
+  async abort(reason?: Error, reset?: PublisherTerminalOptions['resetSendStream'], sent?: () => void): Promise<void> {
     if (this.aborted) return;
     this.aborted = true;
     // Setting `aborted` makes the read loop return WITHOUT reaching its catch, so it
@@ -170,6 +182,12 @@ export class InboundRequestStreamContext {
     // awaiting an earlier update's response hangs forever (§11.4.1: the request
     // stream is gone, so no response can ever arrive).
     this.rejectPendingUpdates(new Error('inbound request stream aborted'));
+    if (reason) {
+      const results = await Promise.allSettled([Promise.resolve().then(() => this.reader.cancel(reason)),
+        Promise.resolve().then(() => reset ? reset(this.writer, reason, this.finishing ?? undefined) : this.writer.abort(reason)).then(sent)]);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+      return;
+    }
     try { await this.reader.cancel(); } catch { /* already closed */ }
     try { await this.writer.abort(); } catch { /* already closed */ }
   }
@@ -187,20 +205,49 @@ export class InboundRequestStreamContext {
     this.handlers.onFailure(err, this);
   }
 
+  private drainFrames() {
+    try {
+      return this.framer.drain();
+    } catch (error) {
+      // The legacy codec uses RangeError for malformed complete frames. Keep
+      // those protocol errors distinct from a peer cancelling its stream.
+      if (this.codec.version === 16 && !(error instanceof ProtocolViolationError)) {
+        throw new ProtocolViolationError(error instanceof Error ? error.message : String(error));
+      }
+      throw error;
+    }
+  }
+
+  private validateOpener(chunk: Uint8Array): void {
+    const opener = this.draft16Opener;
+    if (!opener || chunk.length === 0) return;
+    const count = Math.min(opener.bytes.length - opener.used, chunk.length);
+    opener.bytes.set(chunk.subarray(0, count), opener.used);
+    opener.used += count;
+    if (opener.used < 1 << (opener.bytes[0]! >> 6)) return;
+    if (readVarint(opener.bytes, 0).value !== MessageType.SUBSCRIBE_NAMESPACE) {
+      throw new ProtocolViolationError('Additional draft-16 bidi streams must begin with SUBSCRIBE_NAMESPACE (3.3)');
+    }
+    this.draft16Opener = undefined;
+  }
+
   private async readLoop(): Promise<void> {
     try {
       for (;;) {
-        for (const { message } of this.framer.drain()) {
+        for (const { message } of this.drainFrames()) {
           if (this.aborted || this.failed) return;
           await this.dispatch(message);
         }
         if (this.aborted || this.failed) return;
         const { value, done } = await this.reader.read();
         if (this.aborted || this.failed) return;
-        if (value) this.framer.push(value);
+        if (value) {
+          this.validateOpener(value);
+          this.framer.push(value);
+        }
         if (done) {
-          for (const { message } of this.framer.drain()) await this.dispatch(message);
-          if (this.codec.version === 22 && this.framer.bufferedBytes !== 0) {
+          for (const { message } of this.drainFrames()) await this.dispatch(message);
+          if (isDraft22(this.codec.version) && this.framer.bufferedBytes !== 0) {
             throw new ProtocolViolationError('inbound request stream FIN with a truncated control message');
           }
           if (this.pendingUpdates.length > 0) {

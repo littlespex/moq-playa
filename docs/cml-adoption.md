@@ -33,8 +33,9 @@ registry copy breaks module loading in vitest. Once 2.0.0 and a matching
 
 **Replaced.** `encodeBase64` / `decodeBase64` take over the
 `btoa(String.fromCharCode(...))` and `Uint8Array.from(atob(...), ...)` idioms
-in `packages/player/src/player.ts` (three sites: the LOCMAF frame description,
-the inline init decode, the CMAF pending-init decode),
+in `packages/player/src/player.ts` (the LOCMAF frame description, the inline
+init decode, the CMAF pending-init decodes, the switch-target init),
+`packages/player/src/loc-seek-playback.ts` (the seek seed),
 `packages/player/src/player-pipeline.ts` (video and audio `configure`), and
 `packages/browser/src/webcodecs-video-decoder.ts` (`toBase64`).
 `arrayBufferToHex` replaces the one hex formatter whose output is
@@ -87,11 +88,14 @@ The Playa codes (0x1000+, clear of the IANA MoQT range) are unchanged.
 | LOAD_FAILED | 2020 TRACK_LOAD_ERROR |
 | SUBSCRIPTION_REFUSED | 3010 RESOURCE_DENIED |
 | ALL_TRACKS_REFUSED | 1001 MEDIA_UNAVAILABLE |
+| SELECTION_FAILED | 2019 TRACK_SWITCH_ERROR |
 
 **Lines.** +86 / −1 in `errors.ts`, +38 test lines.
 
 **Behaviour.** Additive only. `svtaCode` is optional on the interface so
-hand-built `PlayerError` values stay valid.
+hand-built `PlayerError` values stay valid. The table is exhaustive by type:
+a new `PlayerErrorCode` without an entry fails the build, which is how
+`SELECTION_FAILED` got its mapping.
 
 **Upstream candidates.**
 - SVTA2070 has no code for a protocol-level request failure on a persistent
@@ -128,11 +132,14 @@ option, so `tfdt.baseMediaDecodeTime` is an exact `bigint` from CML's own
 
 **Replaced in `packages/locmaf`.** `track-context.ts` reads the mdhd, hdlr,
 trex, frma, schm and tenc fields of the CMAF Header with CML readers through a
-small `readFields` adapter. The adapter converts a CML `RangeError` into the
+small `readFields` adapter. LOCMAF's own walker still finds every box and
+charges the read budget for it. The budget is also charged before the copy of
+the tenc key ID and of the constant IV, because CML returns views of the
+Header. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1339 → 1236 lines; track-context.ts 193 → 224.
+**Lines.** mp4-box.ts 1423 → 1257 lines against upstream main; track-context.ts 196 → 230.
 
 **Per-fragment cost.** Four functions run on every fragment:
 `readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
@@ -143,7 +150,16 @@ durations with CML's `readTrunTotals`, which creates no object per sample. A
 micro-benchmark on Node 24 (1-sample and 30-sample fragments) puts all four
 at or below the cost of the hand-written code they replaced.
 
+**Bundle size.** `dist/browser` of `@openmoq/browser` grows from 384.8 kB to
+410.5 kB (89.3 kB to 96.4 kB gzipped) with `cml-iso-bmff`, `cml-drm` and
+`cml-xml` bundled. `@openmoq/locmaf` grows by 1.6 kB gzipped.
+
 **Stayed local, and why.**
+- *`readFirstSamplePresentationTime`* and its bounded walker: the function is
+  an exact-layout validator. It rejects unknown flags, a box whose size
+  differs from the size its flags imply, and the `size == 0` and `size == 1`
+  header forms. CML's cursor accepts those header forms and its readers do
+  not check exact sizes, so the function keeps its fixed-offset reads.
 - *Top-level segment framing* in `readSegmentTimeRanges`,
   `peekSegmentMetadata` and `locateMoofMdat`: Playa clamps an overrunning
   top-level moof to the buffer (corpus vector `bmff/box-overrun` pins it),
@@ -186,6 +202,9 @@ at or below the cost of the hand-written code they replaced.
   for a chunk of 30 samples. It returns a view of a larger buffer unless the
   sizes are computed anyway. A second trial with box objects and CML's box
   writers was larger and slower, and CML has no writer for saiz, saio or senc.
+  The function also charges the read budget with the exact output size before
+  it allocates, so it needs the computed sizes in any case. The trials ran on
+  the function before the read budget was added.
 - *tkhd track_ID* in `track-context.ts`: CML's `readTkhd` needs the whole
   80/92-byte box; LOCMAF needs one leading field, and two synthetic fixtures
   in the repo (and plausibly minimal real headers) stop 4 bytes short.
@@ -302,10 +321,23 @@ meant before.
 
 ---
 
+## Third-party dependencies and the repository tooling
+
+Before this work no package had a third-party runtime dependency. One piece of
+tooling relied on that. `scripts/player-acceptance/group-tail-cli.mjs` links
+the package sources in an archived tree that has no `node_modules`, and it
+left every import outside `@openmoq/` external. With `@svta/cml-utils`
+imported by the player, the helper modules it loads could not resolve that
+import. The checker now links a third-party import from the copy installed
+beside the script when a workspace package declares it as a dependency. Any
+other import stays external.
+
 ## Verification
 
-Before every commit: `pnpm install --frozen-lockfile`, `pnpm -r build`,
-`pnpm test`, `pnpm --dir packages/<p> exec tsc --noEmit` for each touched
-package (including `locmaf`, which CI omits), `pnpm typecheck:tests`,
-`pnpm smoke:exports`, the conformance runner typecheck, `pnpm test:corpus`,
-the examples build and the node-relay typecheck.
+The gate mirrors the `ci` job of `.github/workflows/ci.yml` on Node 24:
+`pnpm install --frozen-lockfile`, `pnpm -r build`,
+`pnpm test --project standard`, the `native-correctness` project,
+`tsc --noEmit` for each package in the CI list (and `locmaf`, which CI
+omits), `pnpm typecheck:tests`, `pnpm smoke:exports`, the conformance runner
+typecheck, `pnpm test:corpus`, the examples build, the node-relay typecheck,
+`git diff --check`, and a clean tree after the build.
