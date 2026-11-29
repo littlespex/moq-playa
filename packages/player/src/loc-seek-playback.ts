@@ -3,6 +3,7 @@ import type { LocHeaders, LocTrackContext, SourceTimestamp } from '@openmoq/loc'
 import type { MediaTimelineEntry } from '@openmoq/msf';
 import type { AudioTimingSource, ClockSource, DecoderCommand, PlaybackEvent, PlaybackPipeline, SyncController } from '@openmoq/playback';
 import { LocmafFrameReader, type LocmafFrameHeader } from '@openmoq/locmaf';
+import { encodeBase64 } from '@svta/cml-utils';
 import { locmafPlaybackSamples } from './locmaf-playback-samples.js';
 import type { MoqtObject, PropertyWireProfile, TrackPropertyValue } from '@openmoq/transport';
 import type { MoqtPlayerConfig, FrameOutputAdapters } from './config.js';
@@ -736,7 +737,7 @@ export class LocSeekPlayback {
     state.releaseEnd = pipeline.holdTrackEnd();
     if (role === 'video') pipeline.setVideoTimingSource(this.output!.timingSource);
     else pipeline.setAudioTimingSource(this.audioTimingSource(state));
-    const initData = state.track.seed ? btoa(String.fromCharCode(...state.track.seed.requested)) : state.track.info.initData;
+    const initData = state.track.seed ? encodeBase64(state.track.seed.requested) : state.track.info.initData;
     const info = state.track.role === 'video' ? { video: { ...state.track.info, ...(initData === undefined ? {} : { initData }) }, audio: undefined }
       : { video: undefined, audio: { ...state.track.info, ...(initData === undefined ? {} : { initData }) } };
     configurePipelines(graph.pipelines, info);

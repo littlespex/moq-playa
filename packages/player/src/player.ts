@@ -57,6 +57,7 @@ import { LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi6
 import type { LocmafFrameHeader, EmsgEvent, LocmafEffectiveSamples, GenBox, LocmafTrackContext } from '@openmoq/locmaf';
 import { resolveTrackDependencies, groupByAlt, parseSapTimeline, parseEventTimeline, parseMediaTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported,
   fieldsFromCatalogText, identityKey, namespaceFieldsOf, sameNamespaceFields } from '@openmoq/msf';
+import { decodeBase64, encodeBase64 } from '@svta/cml-utils';
 
 import { TypedEmitter } from './emitter.js';
 import { HookChain } from './hooks.js';
@@ -3180,7 +3181,7 @@ export class MoqtPlayer {
     try {
       const init = this.decodeResolvedInlineInitData(track);
       const description = init ? codecDescriptionFromInit(init) : null;
-      return description ? btoa(String.fromCharCode(...description)) : undefined;
+      return description ? encodeBase64(description) : undefined;
     } catch {
       return undefined; // an invalid inline init was already surfaced at selection time
     }
@@ -3571,7 +3572,7 @@ export class MoqtPlayer {
     if (initB64 === undefined) return undefined;
     let bytes: Uint8Array;
     try {
-      bytes = Uint8Array.from(atob(initB64), (c) => c.charCodeAt(0));
+      bytes = decodeBase64(initB64);
     } catch {
       throw new Error('inline init data is not valid base64');
     }
@@ -14013,8 +14014,6 @@ export class MoqtPlayer {
     // init data. (initData on TrackInfo is base64, CatalogTrack §5.1.20;
     // selection-time validation already rejected undecodable/empty values.)
     if (this.mediaSource && !this.cmafInitialized) {
-      const decodeBase64 = (b64: string): Uint8Array =>
-        Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
       this.cmafPendingInit = {};
       if (trackInfo.video && this.usesMse(trackInfo.video.packaging) && trackInfo.video.codec) {
         this.cmafPendingInit.video = {
@@ -16468,7 +16467,7 @@ export class MoqtPlayer {
           const track: LocVideoRoleTrack = { role: 'video', info: { packaging: target.packaging as TrackPackaging,
             ...(target.codec === undefined ? {} : { codec: target.codec }), ...(target.width === undefined ? {} : { width: target.width }),
             ...(target.height === undefined ? {} : { height: target.height }),
-            ...(config === undefined ? {} : { initData: btoa(String.fromCharCode(...config)) }) },
+            ...(config === undefined ? {} : { initData: encodeBase64(config) }) },
             ...(target.packaging === 'locmaf' && init ? { frameInit: init } : {}) };
           candidate = attempt.playback.prepareVideoRole({ expectedOwner: oldOwner, track, location: plan.location,
             mediaPts: plan.indexedPts, cutMs: plan.indexedPts,
