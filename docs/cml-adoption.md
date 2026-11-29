@@ -12,7 +12,7 @@ that the Apache-2.0 license and `@svta/cml-abr`'s dash.js notice require.
 
 Versions adopted: `cml-utils` 1.8.0, `cml-error-codes` 0.1.2, `cml-iso-bmff`
 2.0.0, `cml-drm` 1.1.13 (+ peer `cml-xml` 1.2.3). The last three come from the
-`feat/iso-bmff-v2` branch at commit `6c011ec`.
+`feat/iso-bmff-v2` branch at commit `521506a`.
 
 `cml-iso-bmff` 2.0.0 is not published yet. Until it is, the root
 `package.json` has `pnpm.overrides` that link `@svta/cml-iso-bmff`,
@@ -131,7 +131,7 @@ small `readFields` adapter. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1339 → 1247 lines; track-context.ts 193 → 224.
+**Lines.** mp4-box.ts 1339 → 1236 lines; track-context.ts 193 → 224.
 
 **Stayed local, and why.**
 - *Top-level segment framing* in `readSegmentTimeRanges`,
@@ -192,13 +192,11 @@ bytes and a declared size of 1..7 as truncation instead of throwing or moving
 backwards; reader results that need no cast.
 
 **Resolved upstream during this adoption** (common-media-library pull
-requests 767 and 768, merged into `feat/iso-bmff-v2`): `iterateChildBoxes`
+requests 767 to 770, merged into `feat/iso-bmff-v2`): `iterateChildBoxes`
 replaced the local `childBoxes` helper; `readTrun` checks `sample_count`
-against the box before it allocates; a reader's `RangeError` carries the type
-and position of the box that failed (`isIsoBoxReadError`);
-`readIsoBoxDeclaredSize` tells a truncated box from a box with a bad size;
-`resolveTrunSamples` resolves tfhd and trex defaults, and mp4-box.ts now
-calls it.
+against the box before it allocates; `resolveTrunSamples` resolves tfhd and
+trex defaults and accepts the bare default fields, so mp4-box.ts passes its
+`TfhdDefaults` and `TrexDefaults` straight through.
 
 **Upstream candidates.**
 - `readTfdt` reads an unknown version as version 0, and `readEmsg` returns an

@@ -49,7 +49,6 @@ import {
   seekIsoBox,
   type IsoBoxReadCursor,
   type TrackFragmentBaseMediaDecodeTimeBox,
-  type TrackExtendsBox,
   type TrackFragmentHeaderBox,
   type TrackRunBox,
   type TrackRunSample,
@@ -495,7 +494,7 @@ function computeTrunDuration(
 
   const tfhd = tfhdDefault === undefined ? {} : { defaultSampleDuration: tfhdDefault };
   let totalDuration = 0n;
-  for (const sample of resolveCmlTrunSamples(trun, tfhdBoxOf(tfhd))) {
+  for (const sample of resolveCmlTrunSamples(trun, tfhd)) {
     totalDuration += BigInt(sample.sampleDuration ?? trexDefault ?? 0);
   }
   return { totalDuration, sampleCount, scored: true };
@@ -872,16 +871,6 @@ export interface TrunSample {
   readonly flags: number;
 }
 
-/** `defaults` as the tfhd box that CML's `resolveTrunSamples` takes. */
-function tfhdBoxOf(defaults: TfhdDefaults): TrackFragmentHeaderBox {
-  return { type: 'tfhd', version: 0, flags: 0, trackId: 0, ...defaults };
-}
-
-/** `defaults` as the trex box that CML's `resolveTrunSamples` takes. */
-function trexBoxOf(defaults: TrexDefaults): TrackExtendsBox {
-  return { type: 'trex', version: 0, flags: 0, defaultSampleDescriptionIndex: 1, ...defaults };
-}
-
 /**
  * Resolve the samples of a parsed trun against tfhd and trex defaults.
  *
@@ -895,7 +884,7 @@ function trexBoxOf(defaults: TrexDefaults): TrackExtendsBox {
  *   - each sample carries its index and its offset into the mdat payload.
  */
 function resolveTrunSamples(trun: TrunBox, tfhd: TfhdDefaults, trex?: TrexDefaults): TrunSample[] {
-  const resolved = resolveCmlTrunSamples(trun, tfhdBoxOf(tfhd), trex ? trexBoxOf(trex) : null);
+  const resolved = resolveCmlTrunSamples(trun, tfhd, trex);
   const out: TrunSample[] = [];
   let mdatOffset = 0;
   for (let i = 0; i < resolved.length; i++) {
