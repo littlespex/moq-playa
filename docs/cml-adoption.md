@@ -18,8 +18,9 @@ Versions adopted: `cml-utils` 1.7.0, `cml-error-codes` 0.1.2.
 
 **Replaced.** `encodeBase64` / `decodeBase64` take over the
 `btoa(String.fromCharCode(...))` and `Uint8Array.from(atob(...), ...)` idioms
-in `packages/player/src/player.ts` (three sites: the LOCMAF frame description,
-the inline init decode, the CMAF pending-init decode),
+in `packages/player/src/player.ts` (the LOCMAF frame description, the inline
+init decode, the CMAF pending-init decodes, the switch-target init),
+`packages/player/src/loc-seek-playback.ts` (the seek seed),
 `packages/player/src/player-pipeline.ts` (video and audio `configure`), and
 `packages/browser/src/webcodecs-video-decoder.ts` (`toBase64`).
 `arrayBufferToHex` replaces the one hex formatter whose output is
@@ -72,11 +73,14 @@ The Playa codes (0x1000+, clear of the IANA MoQT range) are unchanged.
 | LOAD_FAILED | 2020 TRACK_LOAD_ERROR |
 | SUBSCRIPTION_REFUSED | 3010 RESOURCE_DENIED |
 | ALL_TRACKS_REFUSED | 1001 MEDIA_UNAVAILABLE |
+| SELECTION_FAILED | 2019 TRACK_SWITCH_ERROR |
 
 **Lines.** +86 / −1 in `errors.ts`, +38 test lines.
 
 **Behaviour.** Additive only. `svtaCode` is optional on the interface so
-hand-built `PlayerError` values stay valid.
+hand-built `PlayerError` values stay valid. The table is exhaustive by type:
+a new `PlayerErrorCode` without an entry fails the build, which is how
+`SELECTION_FAILED` got its mapping.
 
 **Upstream candidates.**
 - SVTA2070 has no code for a protocol-level request failure on a persistent
@@ -87,10 +91,23 @@ hand-built `PlayerError` values stay valid.
 
 ---
 
+## Third-party dependencies and the repository tooling
+
+Before this work no package had a third-party runtime dependency. One piece of
+tooling relied on that. `scripts/player-acceptance/group-tail-cli.mjs` links
+the package sources in an archived tree that has no `node_modules`, and it
+left every import outside `@openmoq/` external. With `@svta/cml-utils`
+imported by the player, the helper modules it loads could not resolve that
+import. The checker now links a third-party import from the copy installed
+beside the script when a workspace package declares it as a dependency. Any
+other import stays external.
+
 ## Verification
 
-Before every commit: `pnpm install --frozen-lockfile`, `pnpm -r build`,
-`pnpm test`, `pnpm --dir packages/<p> exec tsc --noEmit` for each touched
-package (including `locmaf`, which CI omits), `pnpm typecheck:tests`,
-`pnpm smoke:exports`, the conformance runner typecheck, `pnpm test:corpus`,
-the examples build and the node-relay typecheck.
+The gate mirrors the `ci` job of `.github/workflows/ci.yml` on Node 24:
+`pnpm install --frozen-lockfile`, `pnpm -r build`,
+`pnpm test --project standard`, the `native-correctness` project,
+`tsc --noEmit` for each package in the CI list (and `locmaf`, which CI
+omits), `pnpm typecheck:tests`, `pnpm smoke:exports`, the conformance runner
+typecheck, `pnpm test:corpus`, the examples build, the node-relay typecheck,
+`git diff --check`, and a clean tree after the build.
