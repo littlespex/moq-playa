@@ -163,10 +163,11 @@ at or below the cost of the hand-written code they replaced.
   or trun leave it 0), so such a trun is unscored. An unresolved field is 0.
   `first_sample_flags` wins for sample 0 even next to per-sample flags, a
   combination the spec forbids. Each sample also carries its mdat offset.
-- *The in-place tfdt patch* and the *sample-dropping rewriter's* byte surgery
-  (`rewriteFragmentDropSamples`, `rewriteTrun`): CML writers produce new boxes
-  and have no splice or in-place operation; the rewriter must preserve
-  unknown trailing boxes verbatim and rebase `data_offset`.
+- *The in-place tfdt patch*: one `DataView` write at the position the read
+  cursor gives. CML has no in-place operation, and this write needs none.
+- *The policy of the sample-dropping rewriter* (`rewriteFragmentDropSamples`):
+  which samples to drop, the extension of the last kept duration, and the
+  `data_offset` rebase. The boxes themselves are written by CML (see below).
 - *HEVC NAL helpers*: codec layer, not ISO BMFF.
 - *LOCMAF's box walker* (`iso-box.ts`) and its section-numbered error
   reporting (`cmaf-chunk.ts`, `chunk-samples.ts`, `emsg.ts`): the unit tests
@@ -192,6 +193,20 @@ schm too short for CML's reader is now a section 13 error. Before, a frma
 under 4 content bytes or a schm under 8 was ignored, and a schm of 8 to 11
 content bytes (no `scheme_version`) was accepted. `@openmoq/locmaf` now has a
 runtime dependency (its index.ts note was updated).
+
+**Rebuilds go through CML's writers.** `filterInitSegment` and
+`rewriteFragmentDropSamples` no longer splice bytes by hand. Each builds a
+container object whose edited child is a box object (the trun, through
+`writeTrun`) and whose other children are raw boxes (`{ type, bytes }`), which
+`writeChildBoxes` copies unchanged. CML computes every box size. The rewriter
+writes into one cursor of the exact output size (`createIsoBoxWriteCursor`
+with `capacity`), because `writeIsoBoxes` starts at 1024 bytes and grows by
+doubling, which took 3.4 times as long for a 523 KB fragment. The output is identical to the
+hand-written splice for well-formed input. Four differences on unusual input:
+a box between the moof and the mdat is kept (it was dropped), mdat bytes after
+the last declared sample are kept (they were zeroed), a moof or traf with
+bytes that are not complete boxes returns null (they were copied), and a
+duration above 2^32 - 1 returns null (it was written modulo 2^32).
 
 **What version 2 resolved.** Version 1 lacked these, and each was a reason to
 keep code local: a `bigint` option for 64-bit fields (`int64:
