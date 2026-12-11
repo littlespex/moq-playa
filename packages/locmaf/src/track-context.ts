@@ -76,22 +76,28 @@ function requireContent(box: IsoBoxHeader, bytes: number): void {
 /**
  * Read the fields of a box the walker located, with a `@svta/cml-iso-bmff`
  * reader on a cursor over its content. CML's readers throw a RangeError when
- * the box is too short for its fields; that is reported as an error of
+ * the box is too short for its fields, and return `undefined` for a full box
+ * with a version they do not know. Both are reported as an error of
  * `section` at the box, matching the walker's own malformation reports.
  */
 function readFields<T>(
     buf: Uint8Array,
     box: IsoBoxHeader,
-    reader: (cursor: IsoBoxReadCursor) => T,
+    reader: (cursor: IsoBoxReadCursor) => T | undefined,
     section: string = SECTION,
 ): T {
+    let fields: T | undefined;
     try {
-        return reader(createIsoBoxReadCursor(buf.subarray(box.contentStart, box.end)));
+        fields = reader(createIsoBoxReadCursor(buf.subarray(box.contentStart, box.end)));
     } catch (error) {
         // Any other error is a defect, not a malformed Header.
         if (!(error instanceof RangeError)) throw error;
         throw new LocmafFormatError(section, box.start, `'${box.type}' box too short for its fields`);
     }
+    if (fields === undefined) {
+        throw new LocmafFormatError(section, box.start, `'${box.type}' box version ${buf[box.contentStart]} is not supported`);
+    }
+    return fields;
 }
 
 /**

@@ -51,7 +51,7 @@
     "prepack": "node ../../scripts/copy-package-notice.mjs"
   },
   "dependencies": {
-    "@svta/cml-iso-bmff": "^2.1.0",
-    "@svta/cml-utils": "^1.8.0"
+    "@svta/cml-iso-bmff": "3.0.0-rc.0",
+    "@svta/cml-utils": "^1.9.0"
   }
 }

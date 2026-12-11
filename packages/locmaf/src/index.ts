@@ -6,8 +6,8 @@
  * an unmodified CMAF pipeline such as MSE. Also encodes CMAF chunks into
  * canonical LOCMAF Objects. Pure TypeScript, no browser APIs. The runtime
  * dependencies are the SVTA Common Media Library's ISO BMFF readers
- * (`@svta/cml-iso-bmff`), used for CMAF Header field parsing, and their
- * peer `@svta/cml-utils`.
+ * (`@svta/cml-iso-bmff`), used for CMAF Header field parsing and for the
+ * `emsg` box, and their peer `@svta/cml-utils`.
  *
  * @see draft-einarsson-moq-locmaf-01
  * @module

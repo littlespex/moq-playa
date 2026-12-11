@@ -53,12 +53,14 @@
     "access": "public"
   },
   "dependencies": {
-    "@openmoq/transport": "workspace:*",
-    "@openmoq/webtransport": "workspace:*",
     "@openmoq/loc": "workspace:*",
     "@openmoq/locmaf": "workspace:*",
     "@openmoq/msf": "workspace:*",
-    "@openmoq/playback": "workspace:*"
+    "@openmoq/playback": "workspace:*",
+    "@openmoq/transport": "workspace:*",
+    "@openmoq/webtransport": "workspace:*",
+    "@svta/cml-iso-bmff": "3.0.0-rc.0",
+    "@svta/cml-utils": "^1.9.0"
   },
   "scripts": {
     "build": "tsc && tsup",

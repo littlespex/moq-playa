@@ -516,6 +516,14 @@ describe('readTrexDefaults', () => {
         const result = readTrexDefaults(init);
         expect(result.size).toBe(0);
     });
+
+    it('skips a trex with an unknown version and keeps the other trex boxes', () => {
+        const unknown = trex({ trackId: 1, defaultSampleDuration: 100 });
+        unknown[8] = 1; // version
+        const init = moov([mvex([unknown, trex({ trackId: 2, defaultSampleDuration: 50 })])]);
+        const result = readTrexDefaults(init);
+        expect([...result.keys()]).toEqual([2]);
+    });
 });
 
 // ─── readMdhdTimescale tests ──────────────────────────────────────
@@ -831,6 +839,12 @@ describe('iterateTrunSamples', () => {
         const trun = fullBox('trun', 0, 0x000200, cat(u32(100))); // size flag + count, no records
         const out = iterateTrunSamples(trun, {});
         expect(out).toBeNull();
+    });
+
+    it('returns null for a trun with an unknown version', () => {
+        const body = cat(u32(1), u32(10)); // one sample with a size
+        expect(iterateTrunSamples(fullBox('trun', 1, 0x000200, body), {})).toHaveLength(1);
+        expect(iterateTrunSamples(fullBox('trun', 2, 0x000200, body), {})).toBeNull();
     });
 });
 
@@ -1333,6 +1347,16 @@ describe('readSegmentTimeRanges with a truncated box', () => {
         const { spy, calls } = makeSpy();
         expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
         expect(calls[0]).toEqual({ kind: 'malformed-moof', detail: 'moof at 0: unsupported tfdt version 2' });
+    });
+
+    it('names the version of a tfdt with an unknown version and no bytes after its flags', () => {
+        const segment = cat(
+            moof([traf([tfhd({ trackId: 1 }), fullBox('tfdt', 3, 0, new Uint8Array(0)), trunNoPerSampleDuration(1)])]),
+            mdat(10),
+        );
+        const { spy, calls } = makeSpy();
+        expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+        expect(calls[0]).toEqual({ kind: 'malformed-moof', detail: 'moof at 0: unsupported tfdt version 3' });
     });
 });
 

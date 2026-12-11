@@ -51,6 +51,26 @@ describe('parseEmsgPayload (ISO 23009-1 emsg, section 14 event-only tracks)', ()
         expect(parseEmsgPayload(payload).messageData).toEqual(Uint8Array.of(9));
     });
 
+    it('rejects a version-1 box with a string that has no NUL terminator', () => {
+        const fields = concat(Uint8Array.of(1, 0, 0, 0), u32(90000), u64(5n), u32(1), u32(0));
+        const text = (s: string) => new TextEncoder().encode(s);
+        // No strings, with a last field byte of 0.
+        expect(() => parseEmsgPayload(fields)).toThrow(LocmafFormatError);
+        // The scheme has no terminator.
+        expect(() => parseEmsgPayload(concat(fields, text('urn:x')))).toThrow(LocmafFormatError);
+        // The value is missing, and the value has no terminator.
+        expect(() => parseEmsgPayload(concat(fields, nul('urn:x')))).toThrow(LocmafFormatError);
+        expect(() => parseEmsgPayload(concat(fields, nul('urn:x'), text('v')))).toThrow(LocmafFormatError);
+        expect(parseEmsgPayload(concat(fields, nul('urn:x'), nul(''))).value).toBe('');
+    });
+
+    it('copies the message data', () => {
+        const payload = concat(Uint8Array.of(1, 0, 0, 0), u32(90000), u64(5n), u32(1), u32(2), nul('urn:x'), nul('v'), Uint8Array.of(9));
+        const { messageData } = parseEmsgPayload(payload);
+        payload[payload.length - 1] = 7;
+        expect(messageData).toEqual(Uint8Array.of(9));
+    });
+
     it('rejects truncated boxes and unknown versions', () => {
         expect(() => parseEmsgPayload(Uint8Array.of(1, 0, 0))).toThrow(LocmafFormatError);
         expect(() => parseEmsgPayload(VECTOR_EMSG.subarray(0, 20))).toThrow(LocmafFormatError);

@@ -3,11 +3,13 @@
  * as genBox elements of an event-only track (section 14). LOCMAF passes each
  * emsg through verbatim ahead of the chunk's locmafHeader; this module reads
  * the two box versions so a receiver can dispatch the timed events without
- * reassembling a CMAF chunk first.
+ * reassembling a CMAF chunk first. The fields are read with the `readEmsg`
+ * reader of `@svta/cml-iso-bmff`.
  *
  * @see draft-einarsson-moq-locmaf-01 section 8, section 14
  * @module
  */
+import { createIsoBoxReadCursor, readEmsg, readInt64AsBigInt } from '@svta/cml-iso-bmff';
 import { LocmafFormatError } from './errors.js';
 import type { GenBox } from './model.js';
 
@@ -36,56 +38,47 @@ export interface EmsgEvent {
 
 const SECTION = '14';
 
-function cString(buf: Uint8Array, start: number, end: number): { text: string; next: number } {
-    let i = start;
-    while (i < end && buf[i] !== 0) i++;
-    if (i >= end) throw new LocmafFormatError(SECTION, start, 'emsg string is not NUL-terminated');
-    return { text: new TextDecoder().decode(buf.subarray(start, i)), next: i + 1 };
-}
-
 /**
  * Parse the payload of an `emsg` box (everything after the box header).
  *
- * @throws {LocmafFormatError} on a truncated box or an unknown version.
+ * @throws {LocmafFormatError} on a truncated box, a string with no NUL
+ *   terminator, or an unknown version.
  */
 export function parseEmsgPayload(payload: Uint8Array): EmsgEvent {
-    if (payload.length < 4) throw new LocmafFormatError(SECTION, 0, 'emsg box too short for version and flags');
-    const version = payload[0]!;
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    if (version === 0) {
-        const scheme = cString(payload, 4, payload.length);
-        const value = cString(payload, scheme.next, payload.length);
-        const fields = value.next;
-        if (fields + 16 > payload.length) throw new LocmafFormatError(SECTION, fields, 'emsg v0 fields truncated');
-        return {
-            version: 0,
-            schemeIdUri: scheme.text,
-            value: value.text,
-            timescale: view.getUint32(fields),
-            presentationTime: BigInt(view.getUint32(fields + 4)),
-            presentationTimeIsDelta: true,
-            eventDuration: view.getUint32(fields + 8),
-            id: view.getUint32(fields + 12),
-            messageData: payload.slice(fields + 16),
-        };
+    let box: ReturnType<typeof readEmsg<bigint>>;
+    try {
+        box = readEmsg(createIsoBoxReadCursor(payload, { int64: readInt64AsBigInt }));
+    } catch (error) {
+        // CML throws a RangeError for a field that passes the end of the box.
+        // Any other error is a defect, not a malformed box.
+        if (!(error instanceof RangeError)) throw error;
+        throw new LocmafFormatError(SECTION, 0, 'emsg box too short for its fields');
     }
-    if (version === 1) {
-        if (payload.length < 24) throw new LocmafFormatError(SECTION, 4, 'emsg v1 fields truncated');
-        const scheme = cString(payload, 24, payload.length);
-        const value = cString(payload, scheme.next, payload.length);
-        return {
-            version: 1,
-            schemeIdUri: scheme.text,
-            value: value.text,
-            timescale: view.getUint32(4),
-            presentationTime: view.getBigUint64(8),
-            presentationTimeIsDelta: false,
-            eventDuration: view.getUint32(16),
-            id: view.getUint32(20),
-            messageData: payload.slice(value.next),
-        };
+    // CML returns undefined for a version other than 0 and 1.
+    if (box === undefined) throw new LocmafFormatError(SECTION, 0, `unknown emsg version ${payload[0]}`);
+    // CML reads a string with no NUL to the end of the box. In version 0 the
+    // fixed fields follow the strings, so that read has already failed. In
+    // version 1 the strings are last, after 24 bytes of fields, so the check
+    // for the two terminators is here.
+    if (box.version === 1) {
+        const schemeEnd = payload.indexOf(0, 24);
+        if (schemeEnd < 0 || payload.indexOf(0, schemeEnd + 1) < 0) {
+            throw new LocmafFormatError(SECTION, 24, 'emsg string is not NUL-terminated');
+        }
     }
-    throw new LocmafFormatError(SECTION, 0, `unknown emsg version ${version}`);
+    const { schemeIdUri, value, timescale, eventDuration, id } = box;
+    return {
+        version: box.version,
+        schemeIdUri,
+        value,
+        timescale,
+        presentationTime: box.version === 1 ? box.presentationTime : BigInt(box.presentationTimeDelta),
+        presentationTimeIsDelta: box.version === 0,
+        eventDuration,
+        id,
+        // CML returns a view of the payload. The event keeps its own copy.
+        messageData: box.messageData.slice(),
+    };
 }
 
 /** The parsed `emsg` boxes among a chunk's genBoxes, in order; other box types are skipped. */
