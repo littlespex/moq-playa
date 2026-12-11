@@ -6,16 +6,19 @@ the line and size delta, what stayed local and why, the behaviour changes, and
 the issues worth raising upstream.
 
 `@svta/cml-iso-bmff` and its peer `@svta/cml-utils` are regular dependencies
-of `@openmoq/browser` and `@openmoq/locmaf`. The tsup configs mark every
-dependency `noExternal`, so CML is bundled into `dist/browser` in those two
-packages and in `@openmoq/player` and `@openmoq/playa`. Each package's
+of `@openmoq/browser`, `@openmoq/locmaf` and `@openmoq/player`. The tsup
+configs mark every dependency `noExternal`, so CML is bundled into
+`dist/browser` in those three packages and in `@openmoq/playa`. Each package's
 `prepack` hook copies the root `NOTICE`, and its `files` list includes it
 in the tarball alongside the workspace license that pnpm supplies. Both
 release paths use `pnpm pack`. The same hook ships `NOTICE` in `@openmoq/msf`
 for fast-json-patch (MIT), also bundled by player and playa.
 
-Versions adopted: `cml-iso-bmff` 2.1.0 and `cml-utils` 1.8.0, both from the
-npm registry.
+Versions adopted: `cml-iso-bmff` 3.0.0-rc.0 and `cml-utils` 1.9.0, both from
+the npm registry. The first adoption used `cml-iso-bmff` 2.1.0 and
+`cml-utils` 1.8.0. The section "Version 3" lists what the upgrade changed.
+The sections before it describe the adoption of version 2, and each statement
+that version 3 changed has a note.
 
 ---
 
@@ -135,8 +138,6 @@ gzipped). The CML writers are 1.8 kB of that growth.
   cursor. CML's `readHdlr`, `readTkhd` and `readTrex` need the whole box, and
   a short box in a trak must not stop the filter: with the readers, one short
   tkhd or hdlr sent the muxed moov to MSE.
-- *A tfdt version check*: CML's `readTfdt` reads every version other than 1
-  as a 32-bit value; Playa rejects versions other than 0 and 1.
 - *A new trun guard* that caps `sample_count` at 100 000 for the sample iterator
   and the rewriter. CML's `readTrun` now rejects a count whose sample records
   do not fit the box, and it allocates nothing for a trun with no per-sample
@@ -165,8 +166,8 @@ gzipped). The CML writers are 1.8 kB of that growth.
   reporting (`cmaf-chunk.ts`, `chunk-samples.ts`, `emsg.ts`): the unit tests
   and the corpus pin section and byte offset on malformation. CML ends a walk
   before a truncated or undersized box with no error, and the position it
-  leaves does not tell the two cases apart. Its `readEmsg` returns an empty
-  box for an unknown version where LOCMAF reports an error.
+  leaves does not tell the two cases apart. `emsg.ts` no longer has its own
+  reader (see "Version 3").
 - *LOCMAF's canonical chunk writer* (`buildCanonicalChunk` in
   `reconstruct.ts`): it writes the moof, the CENC boxes and the mdat with
   `ByteWriter` and box sizes computed up front. A trial wrote the same bytes
@@ -184,9 +185,11 @@ gzipped). The CML writers are 1.8 kB of that growth.
 - *tkhd track_ID* in `track-context.ts`: CML's `readTkhd` needs the whole
   92-byte or 104-byte box; LOCMAF needs one leading field, and two synthetic fixtures
   in the repo (and plausibly minimal real headers) stop 4 bytes short.
-- *`codecDescriptionFromInit`* (`frame.ts`): CML's `readAudioSampleEntry`
-  does not handle the QuickTime v1/v2 sound description extensions (44/64
-  fixed bytes).
+- *`codecDescriptionFromInit`* (`frame.ts`) and the protected sample entry
+  of `track-context.ts`: LOCMAF reads the child boxes of a QuickTime sound
+  description of version 1 or 2 (44 or 64 fixed bytes). CML reads no vendor
+  format. In version 3, `readAudioSampleEntry` returns `undefined` for such an
+  entry, so the length rule stays local (see "Version 3").
 
 **Behaviour.** The documented contracts hold (the mp4-box tests, the BMFF
 corpus, the fuzz and regression suites pass unchanged). On valid input, `filterInitSegment` reads the track_ID of a version 1 tkhd at
@@ -199,7 +202,7 @@ as extending to the parent end is a leniency: ISO/IEC 14496-12 section 4.2
 allows size 0 only for the last box in a file. A nested tfdt or trun too
 short for its fields produces `malformed-moof` and null; short tfhd defaults
 retain the tolerant read. `readMdhdTimescale` still rejects versions other
-than 0/1 through an explicit check. `readFirstSamplePresentationTime`
+than 0/1. With version 3, CML's `readMdhd` makes that check. `readFirstSamplePresentationTime`
 returns null for a fragment that has a `uuid` box below 24 bytes, because
 CML counts the 16 bytes of `usertype` as header and treats a shorter `uuid`
 box as truncated. Upstream's walker skipped such a box. A differential fuzz of
@@ -282,19 +285,89 @@ replaced the end-position checks of `readFirstSamplePresentationTime` and
 gave `readSegmentTimeRanges` its `malformed-moof` report back.
 
 **Upstream candidates.**
-- `readTfdt` reads an unknown version as version 0, and `readEmsg` returns an
-  empty box for one. An error for an unknown version would let callers drop
-  their own version checks. A strict mode for exact sizes and unknown flags
+- Resolved in version 3: `readTfdt` read an unknown version as version 0, and
+  `readEmsg` returned an empty box for one. A strict mode for exact sizes and unknown flags
   was explored and not proposed: hls.js, dash.js and Shaka Player have no
   validator of this kind, and the checks above need no new export. CML
   documents them in its guide ("Checking the exact layout of a box") and
   tests the cursor position after `readTfhd`, `readTfdt`, `readTrun` and
   `readTrunTotals`. That change is on a branch of `common-media-library` and
   is not merged yet.
-- `readAudioSampleEntry`: honour the QuickTime v1/v2 extension sizes before
-  reading child boxes.
+- Resolved in version 3: `readAudioSampleEntry` read the child boxes of a
+  QuickTime sound description at the wrong offset. The reader now returns
+  `undefined` for that entry.
 - `readTkhd` (and the other header readers) cannot read only the leading
   fields of a box that is cut short.
+
+---
+
+## Version 3
+
+`@svta/cml-iso-bmff` 3.0.0 follows ISO/IEC 14496-12:2026, clause 4.2.2: a
+built-in reader returns `undefined` for a full box with a version it does not
+know. Version 2 read such a box with the layout of version 0. Version 3 also
+exports constants for the tfhd and trun flags. The changes address
+openmoq/moq-playa issues 106 and 107.
+
+**Replaced in the upgrade.**
+- *Version checks.* `readTfdtChecked` and `readMdhdTimescale` in
+  `mp4-box.ts` no longer compare `version`. They test the reader result for
+  `undefined`. `readFirstSamplePresentationTime` does the same for the tfhd
+  and the tfdt.
+- *Flag constants.* `mp4-box.ts` uses CML's `TFHD_*` and `TRUN_*` constants.
+  Its 13 local constants are gone.
+- *The `emsg` reader of LOCMAF.* `parseEmsgPayload` in `emsg.ts` reads the box
+  with CML's `readEmsg` and the `readInt64AsBigInt` option. Version 2 returned
+  an empty box for an unknown version, where LOCMAF reports an error. One
+  check stays local: CML reads a string with no NUL terminator to the end of
+  the box, and LOCMAF rejects that string.
+- *The edit list check of the player.* `hasPresentationEdit` moved from
+  `player.ts` to `presentation-edit.ts`. It finds each elst with
+  `seekIsoBoxes` and reads it with `readElst`, with `truncated: 'throw'`. The
+  hand-written recursive walk is gone. `@openmoq/player` now declares the two
+  CML packages as dependencies. Its bundle already had them through
+  `@openmoq/locmaf`.
+
+**Behaviour changes.** Each applies only to a box with an unknown version or
+to malformed input.
+- `readTrexDefaults` skips a trex with a version other than 0. Version 2 read
+  it.
+- `iterateTrunSamples` and `rewriteFragmentDropSamples` return null for a
+  trun with a version other than 0 and 1. Version 2 read it with the layout
+  of version 0. `readSegmentTimeRanges` still reads a trun of every version,
+  as CML's `readTrunTotals` does.
+- A tfdt with a version above 1 and no bytes after its flags is
+  `malformed-moof` with the detail `unsupported tfdt version`. Version 2
+  threw a RangeError for the short box, so the detail named the short read.
+- `parseLocmafTrackContext` reports a section 6 error for an mdhd with a
+  version above 1, and for an hdlr or a trex with a version other than 0. It
+  reports a section 13 error for a schm with a version other than 0. Version 2
+  read each of them.
+- `parseEmsgPayload` reports offset 0 for a box too short for its fields. The
+  hand-written reader reported the offset of the short field.
+- `hasPresentationEdit` fails closed for more malformed Headers: a nested box
+  with `size == 0`, a `uuid` box below 24 bytes, and an elst whose
+  `entry_count` passes the end of the box. The hand-written walk read only the
+  first entry.
+
+**Issue 106 (largesize boxes in the sample rewriter).** The rewriter needed no
+change. It already accepts a largesize header and lets CML's writer reject an
+overflowed field. CML's guide "Writing a source box with a largesize field"
+now documents the rule the rewriter uses: the rebuilt moof, traf and mdat have
+an 8-byte header, so the rewriter subtracts the 8 bytes from `data_offset`.
+`hasBoundedHeaders` stays local. It accepts 1 to 7 bytes after the last child
+box, which a walk with `truncated: 'throw'` rejects, and it rejects a
+top-level box with `size == 0`, which CML accepts.
+
+**Issue 107 (audio sample entry length).** CML's `readAudioSampleEntry` now
+applies the rule of the issue: an `AudioSampleEntryV1` in an stsd of version 1
+has 28 bytes of fields. For a QuickTime sound description the reader returns
+`undefined` and reads no child box. LOCMAF must read the child boxes of that
+entry too, and its walker charges the read budget and reports section errors.
+So `sampleEntryFieldsLength` and `protectedEntryFieldsLength` stay local. The
+two rules differ for one input: an entry of version 2 or above in an stsd of
+version 1. LOCMAF reads its child boxes after 28 bytes, and CML returns
+`undefined`.
 
 ---
 

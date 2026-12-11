@@ -6,15 +6,17 @@
  * (init segment filtering).
  *
  * Box structure and field parsing is delegated to `@svta/cml-iso-bmff`
- * version 2: boxes are located with its read cursor (`seekIsoBox`,
+ * version 3: boxes are located with its read cursor (`seekIsoBox`,
  * `iterateChildBoxes`) and their fields are read with the tfhd/tfdt/trun/trex/mdhd
  * readers. The cursor carries each box's byte range, and the
  * `readInt64AsBigInt` option keeps `tfdt.baseMediaDecodeTime` an exact
  * `bigint`. The two validators, `readSegmentTimeRanges` and
  * `readFirstSamplePresentationTime`, create their cursor with the
- * `truncated: 'throw'` option of version 2.1, so a box with a size below its
- * header size, or past the end of its parent, is an error and not the end of
- * the walk. What stays local is Playa policy, not parsing:
+ * `truncated: 'throw'` option, so a box with a size below its header size, or
+ * past the end of its parent, is an error and not the end of the walk. A CML
+ * reader returns `undefined` for a full box with a version it does not know,
+ * and each caller treats that box as malformed. The tfhd and trun flag
+ * constants are CML exports. What stays local is Playa policy, not parsing:
  *
  *   - Top-level segment framing (`readSegmentTimeRanges`, `peekSegmentMetadata`,
  *     `locateMoofMdat`) is a local walk. `readSegmentTimeRanges` clamps an
@@ -72,6 +74,19 @@ import {
   resolveTrunSamples as resolveCmlTrunSamples,
   seekIsoBox,
   seekIsoBoxes,
+  TFHD_BASE_DATA_OFFSET_PRESENT,
+  TFHD_DEFAULT_BASE_IS_MOOF,
+  TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+  TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT,
+  TFHD_DEFAULT_SAMPLE_SIZE_PRESENT,
+  TFHD_DURATION_IS_EMPTY,
+  TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT,
+  TRUN_DATA_OFFSET_PRESENT,
+  TRUN_FIRST_SAMPLE_FLAGS_PRESENT,
+  TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT,
+  TRUN_SAMPLE_DURATION_PRESENT,
+  TRUN_SAMPLE_FLAGS_PRESENT,
+  TRUN_SAMPLE_SIZE_PRESENT,
   writeBytes,
   writeChildBoxes,
   writeIsoBox,
@@ -215,14 +230,15 @@ const MAX_TRUN_SAMPLE_COUNT = 100_000;
 
 /**
  * tfdt reader that rejects versions other than 0 and 1. CML's `readTfdt`
- * reads every version other than 1 as a 32-bit value. With the `bigint`
- * cursor, `baseMediaDecodeTime` is exact for both versions.
+ * returns `undefined` for such a version and reads only the version byte.
+ * With the `bigint` cursor, `baseMediaDecodeTime` is exact for both versions.
+ *
+ * @throws RangeError for an unknown version or a box too short for its fields.
  */
 function readTfdtChecked(cursor: BoxCursor): TfdtBox {
+  const body = cursor.pos;
   const tfdt = readTfdt(cursor);
-  if (tfdt.version !== 0 && tfdt.version !== 1) {
-    throw new RangeError(`unsupported tfdt version ${tfdt.version}`);
-  }
+  if (!tfdt) throw new RangeError(`unsupported tfdt version ${cursor.view.getUint8(body)}`);
   return tfdt;
 }
 
@@ -234,10 +250,17 @@ type TrunBox = Extract<TrackRunBox, { samples: TrackRunSample[] }>;
  * {@link MAX_TRUN_SAMPLE_COUNT}. CML's `readTrun` throws before allocating
  * when the declared sample records exceed the box. For a trun with no
  * per-sample fields CML returns only `sampleCount`, and this reader adds one
- * empty record per sample so that callers see one shape.
+ * empty record per sample so that callers see one shape. CML's `readTrun`
+ * returns `undefined` for a version other than 0 and 1, and this reader
+ * rejects that trun too.
+ *
+ * @throws RangeError for an unknown version, a count above the cap, or a box
+ *   too short for its fields.
  */
 function readTrunGuarded(cursor: BoxCursor): TrunBox {
+  const body = cursor.pos;
   const trun = readTrun(cursor);
+  if (!trun) throw new RangeError(`unsupported trun version ${cursor.view.getUint8(body)}`);
   const sampleCount = trun.samples ? trun.samples.length : trun.sampleCount;
   if (sampleCount > MAX_TRUN_SAMPLE_COUNT) {
     throw new RangeError(`trun sample_count ${sampleCount} exceeds ${MAX_TRUN_SAMPLE_COUNT}`);
@@ -527,14 +550,16 @@ export function readFirstSamplePresentationTime(moof: Uint8Array): bigint | null
       if (!hasSize32(box)) return null;
       if (type === 'tfhd') {
         if (hasHeader) return null;
-        const { version, flags, trackId } = readTfhd(box);
-        if (version !== 0 || flags & ~TFHD_KNOWN_FLAGS || flags & TFHD_FLAG_DURATION_IS_EMPTY
-            || trackId === 0 || box.pos !== box.end) return null;
+        // CML returns undefined for a tfhd version other than 0.
+        const tfhd = readTfhd(box);
+        if (!tfhd || tfhd.flags & ~TFHD_KNOWN_FLAGS || tfhd.flags & TFHD_DURATION_IS_EMPTY
+            || tfhd.trackId === 0 || box.pos !== box.end) return null;
         hasHeader = true;
       } else if (type === 'tfdt') {
         if (decodeTime !== null) return null;
+        // CML returns undefined for a tfdt version other than 0 and 1.
         const tfdt = readTfdt(box);
-        if (tfdt.version > 1 || tfdt.flags !== 0 || box.pos !== box.end) return null;
+        if (!tfdt || tfdt.flags !== 0 || box.pos !== box.end) return null;
         decodeTime = tfdt.baseMediaDecodeTime;
       } else if (type === 'trun') {
         // Read with CML's field functions, not readTrun: only sample zero is
@@ -543,20 +568,20 @@ export function readFirstSamplePresentationTime(moof: Uint8Array): bigint | null
         const flags = readUint24(box);
         const count = readUint32(box);
         if (version > 1 || flags & ~TRUN_KNOWN_FLAGS
-            || (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) && (flags & TRUN_FLAG_SAMPLE_FLAGS)) return null;
-        if (flags & TRUN_FLAG_DATA_OFFSET) box.pos += 4;
-        if (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) box.pos += 4;
+            || (flags & TRUN_FIRST_SAMPLE_FLAGS_PRESENT) && (flags & TRUN_SAMPLE_FLAGS_PRESENT)) return null;
+        if (flags & TRUN_DATA_OFFSET_PRESENT) box.pos += 4;
+        if (flags & TRUN_FIRST_SAMPLE_FLAGS_PRESENT) box.pos += 4;
         // Bytes of one sample record before its composition time offset.
         let ctoOffset = 0;
-        if (flags & TRUN_FLAG_SAMPLE_DURATION) ctoOffset += 4;
-        if (flags & TRUN_FLAG_SAMPLE_SIZE) ctoOffset += 4;
-        if (flags & TRUN_FLAG_SAMPLE_FLAGS) ctoOffset += 4;
-        const stride = flags & TRUN_FLAG_SAMPLE_CTO ? ctoOffset + 4 : ctoOffset;
+        if (flags & TRUN_SAMPLE_DURATION_PRESENT) ctoOffset += 4;
+        if (flags & TRUN_SAMPLE_SIZE_PRESENT) ctoOffset += 4;
+        if (flags & TRUN_SAMPLE_FLAGS_PRESENT) ctoOffset += 4;
+        const stride = flags & TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT ? ctoOffset + 4 : ctoOffset;
         // Bound the WHOLE declared table, even though only sample zero is read.
         if (box.pos + count * stride !== box.end) return null;
         if (count && firstOffset === undefined) {
           const at = box.pos + ctoOffset;
-          firstOffset = flags & TRUN_FLAG_SAMPLE_CTO
+          firstOffset = flags & TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT
             ? BigInt(version === 1 ? box.view.getInt32(at) : box.view.getUint32(at)) : 0n;
         }
       }
@@ -655,29 +680,14 @@ export type DiagnosticKind =
   | 'no-duration'
   | 'malformed-moof';
 
-// tfhd flags (ISO/IEC 14496-12 §8.8.7)
-const TFHD_FLAG_BASE_DATA_OFFSET = 0x000001;
-const TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX = 0x000002;
-const TFHD_FLAG_DEFAULT_SAMPLE_DURATION = 0x000008;
-const TFHD_FLAG_DEFAULT_SAMPLE_SIZE = 0x000010;
-const TFHD_FLAG_DEFAULT_SAMPLE_FLAGS = 0x000020;
-const TFHD_FLAG_DURATION_IS_EMPTY = 0x010000;
-const TFHD_FLAG_DEFAULT_BASE_IS_MOOF = 0x020000;
+// The tfhd and trun flag constants are CML exports (ISO/IEC 14496-12 §8.8.7, §8.8.8).
 /** Every tfhd flag that {@link readFirstSamplePresentationTime} accepts. */
-const TFHD_KNOWN_FLAGS = TFHD_FLAG_BASE_DATA_OFFSET | TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX
-  | TFHD_FLAG_DEFAULT_SAMPLE_DURATION | TFHD_FLAG_DEFAULT_SAMPLE_SIZE | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS
-  | TFHD_FLAG_DURATION_IS_EMPTY | TFHD_FLAG_DEFAULT_BASE_IS_MOOF;
-
-// trun flags (ISO/IEC 14496-12 §8.8.8)
-const TRUN_FLAG_DATA_OFFSET = 0x000001;
-const TRUN_FLAG_FIRST_SAMPLE_FLAGS = 0x000004;
-const TRUN_FLAG_SAMPLE_DURATION = 0x000100;
-const TRUN_FLAG_SAMPLE_SIZE = 0x000200;
-const TRUN_FLAG_SAMPLE_FLAGS = 0x000400;
-const TRUN_FLAG_SAMPLE_CTO = 0x000800;
+const TFHD_KNOWN_FLAGS = TFHD_BASE_DATA_OFFSET_PRESENT | TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT
+  | TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT | TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT
+  | TFHD_DURATION_IS_EMPTY | TFHD_DEFAULT_BASE_IS_MOOF;
 /** Every trun flag that {@link readFirstSamplePresentationTime} accepts. */
-const TRUN_KNOWN_FLAGS = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_DURATION
-  | TRUN_FLAG_SAMPLE_SIZE | TRUN_FLAG_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_CTO;
+const TRUN_KNOWN_FLAGS = TRUN_DATA_OFFSET_PRESENT | TRUN_FIRST_SAMPLE_FLAGS_PRESENT | TRUN_SAMPLE_DURATION_PRESENT
+  | TRUN_SAMPLE_SIZE_PRESENT | TRUN_SAMPLE_FLAGS_PRESENT | TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
 
 /** Keep CML's bounds checks and rescan only totals beyond exact number precision. */
 function readTrunTotalsExact(cursor: BoxCursor) {
@@ -688,7 +698,8 @@ function readTrunTotalsExact(cursor: BoxCursor) {
   let exact = BigInt(total);
   if (!Number.isSafeInteger(total)) {
     const flags = cursor.view.getUint32(body) & 0xffffff;
-    const stride = 4 + ((flags & 0x200) ? 4 : 0) + ((flags & 0x400) ? 4 : 0) + ((flags & 0x800) ? 4 : 0);
+    const stride = 4 + (flags & TRUN_SAMPLE_SIZE_PRESENT ? 4 : 0) + (flags & TRUN_SAMPLE_FLAGS_PRESENT ? 4 : 0)
+      + (flags & TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT ? 4 : 0);
     exact = 0n;
     for (let at = cursor.pos - totals.sampleCount * stride; at < cursor.pos; at += stride) {
       exact += BigInt(cursor.view.getUint32(at));
@@ -853,8 +864,8 @@ export function readSegmentTimeRanges(
  * Read trex defaults for every track declared in an init segment's
  * moov → mvex → trex chain.
  *
- * A trex too short for its fields is skipped, and the other trex boxes are
- * kept. A trex declaring a size past its mvex ends the walk of that mvex, so
+ * A trex too short for its fields, or with a version other than 0, is
+ * skipped, and the other trex boxes are kept. A trex declaring a size past its mvex ends the walk of that mvex, so
  * its fields are never read from a following sibling.
  *
  * @returns Map keyed by track_id. Empty if no mvex is present.
@@ -869,6 +880,7 @@ export function readTrexDefaults(initSegment: Uint8Array): Map<number, TrexDefau
       rethrowUnlessRangeError(error);
       continue;
     }
+    if (!trex) continue;
     result.set(trex.trackId, {
       trackId: trex.trackId,
       defaultSampleDuration: trex.defaultSampleDuration,
@@ -894,9 +906,8 @@ export function readMdhdTimescale(initSegment: Uint8Array): number | null {
     // seekIsoBox moves on to the next moov, trak or mdia when one has no mdhd.
     const mdhdBox = seekIsoBox(cursorOver(initSegment), ['moov', 'trak', 'mdia', 'mdhd']);
     if (!mdhdBox) return null;
-    const mdhd = readMdhd(mdhdBox);
-    if (mdhd.version !== 0 && mdhd.version !== 1) return null;
-    return mdhd.timescale === 0 ? null : mdhd.timescale;
+    // CML returns undefined for an mdhd version other than 0 and 1.
+    return readMdhd(mdhdBox)?.timescale || null;
   } catch (error) {
     rethrowUnlessRangeError(error);
     return null;
@@ -1072,18 +1083,18 @@ function readTfhdHeader(tfhd: BoxCursor): TfhdHeader {
   const defaults: { defaultSampleDuration?: number; defaultSampleSize?: number; defaultSampleFlags?: number } = {};
   if (tfhd.end - tfhd.pos < 4) return { flags, defaults };
   tfhd.pos += 4; // track_ID
-  if (flags & TFHD_FLAG_BASE_DATA_OFFSET) tfhd.pos += 8;
-  if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX) tfhd.pos += 4;
+  if (flags & TFHD_BASE_DATA_OFFSET_PRESENT) tfhd.pos += 8;
+  if (flags & TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT) tfhd.pos += 4;
   const fits = () => tfhd.end - tfhd.pos >= 4;
-  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) {
+  if (flags & TFHD_DEFAULT_SAMPLE_DURATION_PRESENT) {
     if (!fits()) return { flags, defaults };
     defaults.defaultSampleDuration = readUint32(tfhd);
   }
-  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) {
+  if (flags & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT) {
     if (!fits()) return { flags, defaults };
     defaults.defaultSampleSize = readUint32(tfhd);
   }
-  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) {
+  if (flags & TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT) {
     if (!fits()) return { flags, defaults };
     defaults.defaultSampleFlags = readUint32(tfhd);
   }
@@ -1305,7 +1316,7 @@ const REWRITE_CONFIG = { writers: { trun: writeTrun } };
  * is copied unchanged, so CML computes the trun, traf and moof sizes. The
  * mdat is written with the bytes of the kept samples, in order.
  *
- * The new trun **always** has `TRUN_FLAG_SAMPLE_DURATION` set with explicit
+ * The new trun **always** has `TRUN_SAMPLE_DURATION_PRESENT` set with explicit
  * per-sample durations, even when the input relied on
  * `default_sample_duration` from tfhd/trex. The last kept sample's duration
  * is extended by the dropped samples' decode time. Otherwise the fragment
@@ -1341,7 +1352,7 @@ export function rewriteFragmentDropSamples(
 
   // Reject fragments using absolute base_data_offset — re-anchoring is
   // out of scope for this rewriter.
-  if ((traf.tfhd.flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0) return null;
+  if ((traf.tfhd.flags & TFHD_BASE_DATA_OFFSET_PRESENT) !== 0) return null;
 
   const samples = resolveTrunSamples(traf.trun, traf.tfhd.defaults, trex);
 
@@ -1379,7 +1390,7 @@ export function rewriteFragmentDropSamples(
   try {
     const trun: TrunBox = {
       ...traf.trun,
-      flags: traf.trun.flags | TRUN_FLAG_SAMPLE_DURATION,
+      flags: traf.trun.flags | TRUN_SAMPLE_DURATION_PRESENT,
       samples: keptRecords,
     };
     // Write the trun once on its own to learn its size change.

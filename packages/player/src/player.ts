@@ -54,6 +54,7 @@ import type { SelectionIntent, TrackIdentity } from './catalog-selection.js';
 import { buildCatalogSelection, resolveSelection } from './catalog-selection.js';
 import { composeSelection } from './selection-composition.js';
 import { selectionIntentFromConfig } from './configured-selection.js';
+import { hasPresentationEdit } from './presentation-edit.js';
 import type { LocHeaders } from '@openmoq/loc';
 import { LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi64, LocmafFrameReader, LocmafFrameReadError, LocmafReadLimitError, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseLocmafTrackContext, parseEmsgBoxes } from '@openmoq/locmaf';
 import type { LocmafFrameHeader, EmsgEvent, LocmafEffectiveSamples, GenBox, LocmafTrackContext } from '@openmoq/locmaf';
@@ -248,38 +249,6 @@ interface PresentedFrameElement {
 /** Engine timestamps are integer microseconds: offset and sample time may each lose under one. */
 const PRESENTED_FRAME_QUANTIZATION_US = 2n;
 const MAX_PRESENTATION_CANDIDATES = 64;
-
-/** Fail closed when an edit list makes raw sample PTS insufficient to date presentation. */
-function hasPresentationEdit(bytes: Uint8Array): boolean {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const path = [0x6d6f6f76, 0x7472616b, 0x65647473, 0x656c7374]; // moov/trak/edts/elst
-  const scan = (start: number, end: number, depth: number): boolean => {
-    for (let pos = start; pos < end;) {
-      if (end - pos < 8) return true;
-      let size = view.getUint32(pos), body = pos + 8;
-      const type = view.getUint32(pos + 4);
-      if (size === 1) {
-        if (end - pos < 16) return true;
-        const large = view.getBigUint64(pos + 8);
-        if (large > BigInt(end - pos)) return true;
-        size = Number(large); body += 8;
-      } else if (size === 0) size = end - pos;
-      if (size < body - pos || size > end - pos) return true;
-      if (type === path[depth]) {
-        if (depth < 3) { if (scan(body, pos + size, depth + 1)) return true; }
-        else {
-          if (pos + size - body < 8 || view.getUint8(body) > 1) return true;
-          const v1 = view.getUint8(body) === 1;
-          if (view.getUint32(body + 4) !== 0 && (pos + size - body < (v1 ? 28 : 20)
-              || (v1 ? view.getBigInt64(body + 16) !== 0n : view.getInt32(body + 12) !== 0))) return true;
-        }
-      }
-      pos += size;
-    }
-    return false;
-  };
-  return scan(0, bytes.length, 0);
-}
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 

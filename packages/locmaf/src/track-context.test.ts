@@ -180,6 +180,19 @@ describe('track field boundaries', () => {
         }
     });
 
+    it.each([
+        ['mdhd', 2, '6'], ['hdlr', 1, '6'], ['trex', 1, '6'], ['schm', 1, '13'],
+    ] as const)('rejects %s with the unknown version %i', (type, version, section) => {
+        const init = buildInit({ trackId: 1, timescale: 90000, handler: 'vide',
+            encryption: { scheme: 'cenc', perSampleIvSize: 8 } });
+        const at = indexOfFourcc(init, type) - 4;
+        init[at + 8] = version;
+        expect(() => parseLocmafTrackContext(init)).toThrow(LocmafFormatError);
+        try { parseLocmafTrackContext(init); } catch (error) {
+            expect(error).toMatchObject({ section, offset: at });
+        }
+    });
+
     it.each([8, 0])('charges the tenc KID and constant IV before copying (IV size %i)', (ivSize) => {
         const init = cencVideoInit(ivSize);
         const required = ivSize === 0 ? 32 : 16;
